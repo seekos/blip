@@ -18,18 +18,23 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     notification::Notification,
     resizable::{h_resizable, resizable_panel, v_resizable},
+    scroll::ScrollableElement as _,
+    spinner::Spinner,
     v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::session::store::{self, AppSettings, DirectoryHistory, RemoteOpenBehavior};
+use crate::discovery::DiscoveredDevice;
+use crate::session::store::{
+    self, AppSettings, DirectoryHistory, RemoteOpenBehavior, SavedAuth, SavedProfile,
+};
 use crate::sftp::session::{join_remote, remote_parent};
 use crate::sftp::types::{
     ErrorContext, ExistingPolicy, FileEntry, HostKeyDecision, HostKeyPrompt, RemoteProtocol,
@@ -52,6 +57,9 @@ pub enum WorkspaceEvent {
         private_key: PathBuf,
     },
     PublicKeyInstallFailed(SharedString),
+    ConnectProfile(SavedProfile),
+    SelectDiscovered(DiscoveredDevice),
+    OpenFavorites,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
@@ -65,6 +73,8 @@ pub struct Workspace {
     collapsed: bool,
     state: SessionState,
     settings: AppSettings,
+    profiles: Vec<SavedProfile>,
+    discovered_devices: Vec<DiscoveredDevice>,
     directory_history: DirectoryHistory,
     /// 当前连接用来查找/更新远端目录历史的 `user@host`。
     remote_endpoint: Option<(RemoteProtocol, String, String)>,
@@ -280,9 +290,11 @@ impl Workspace {
             local,
             remote,
             transfers,
-            collapsed: false,
+            collapsed: true,
             state: SessionState::Disconnected,
             settings,
+            profiles: Vec::new(),
+            discovered_devices: Vec::new(),
             directory_history,
             remote_endpoint: None,
             connection_generation: 0,
@@ -311,17 +323,23 @@ impl Workspace {
         cx.notify();
     }
 
+    pub fn set_profiles(&mut self, profiles: Vec<SavedProfile>, cx: &mut Context<Self>) {
+        self.profiles = profiles;
+        cx.notify();
+    }
+
+    pub fn set_discovered_devices(
+        &mut self,
+        devices: Vec<DiscoveredDevice>,
+        cx: &mut Context<Self>,
+    ) {
+        self.discovered_devices = devices;
+        cx.notify();
+    }
+
     // -----------------------------------------------------------------------
     // 给根实体用的访问器
     // -----------------------------------------------------------------------
-
-    pub fn local(&self) -> Entity<FilePane> {
-        self.local.clone()
-    }
-
-    pub fn remote(&self) -> Entity<FilePane> {
-        self.remote.clone()
-    }
 
     pub fn transfers(&self) -> Entity<TransferQueue> {
         self.transfers.clone()
@@ -1143,6 +1161,7 @@ impl Workspace {
         let local_dir = self.local.read(cx).path().to_string();
         let id = self.next_transfer_id;
         self.next_transfer_id += 1;
+        self.collapsed = false;
 
         self.transfers.update(cx, |queue, cx| {
             queue.enqueue(
@@ -1360,6 +1379,7 @@ impl Workspace {
         for target in targets {
             let id = self.next_transfer_id;
             self.next_transfer_id += 1;
+            self.collapsed = false;
 
             // 名字带一个结尾的 `/`，一眼能看出这是文件夹而不是同名文件。
             let row_direction = match direction {
@@ -1399,6 +1419,7 @@ impl Workspace {
 
         let id = self.next_transfer_id;
         self.next_transfer_id += 1;
+        self.collapsed = false;
 
         self.transfers.update(cx, |queue, cx| {
             queue.enqueue(id, name.clone(), TransferDirection::Upload, size, cx)
@@ -1499,6 +1520,10 @@ impl Workspace {
                     PaneSide::Remote => self.confirm_delete(entries, window, cx),
                 }
             }
+            FileAction::NewFile => match side {
+                PaneSide::Local => self.new_local_file(window, cx),
+                PaneSide::Remote => self.new_file(window, cx),
+            },
             FileAction::NewFolder => match side {
                 PaneSide::Local => self.new_local_folder(window, cx),
                 PaneSide::Remote => self.new_folder(window, cx),
@@ -1993,7 +2018,7 @@ impl Workspace {
         });
     }
 
-    /// 不针对某个条目的菜单动作。目前只有「新建目录」。
+    /// 不针对某个条目的菜单动作（新建文件 / 新建目录）。
     fn handle_pane_action(
         &mut self,
         side: PaneSide,
@@ -2002,6 +2027,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match action {
+            FileAction::NewFile => match side {
+                PaneSide::Local => self.new_local_file(window, cx),
+                PaneSide::Remote => self.new_file(window, cx),
+            },
             FileAction::NewFolder => match side {
                 PaneSide::Local => self.new_local_folder(window, cx),
                 PaneSide::Remote => self.new_folder(window, cx),
@@ -2147,70 +2176,41 @@ impl Workspace {
         });
     }
 
+    fn new_local_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_local_create_dialog(CreateEntryKind::File, window, cx);
+    }
+
     fn new_local_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_local_create_dialog(CreateEntryKind::Folder, window, cx);
+    }
+
+    fn open_local_create_dialog(
+        &mut self,
+        kind: CreateEntryKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let dir = PathBuf::from(self.local.read(cx).path());
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("新目录名称"));
         let local = self.local.clone();
-        let focus_on_mount = Rc::new(Cell::new(true));
-
-        window.open_dialog(cx, move |dialog, window, cx| {
-            let input = input.clone();
-            let dir = dir.clone();
-            let local = local.clone();
-            let focus_on_mount = focus_on_mount.clone();
-
-            if focus_on_mount.replace(false) {
-                let input = input.clone();
-                window.defer(cx, move |window, cx| {
-                    input.focus_handle(cx).focus(window, cx);
-                });
-            }
-
-            dialog
-                .title("新建本地目录")
-                .child(Input::new(&input).w_full())
-                .footer(
-                    h_flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            Button::new("local-new-folder-cancel")
-                                .label("取消")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("local-new-folder-ok")
-                                .primary()
-                                .label("创建")
-                                .on_click(move |_, window, cx| {
-                                    let name = input.read(cx).value().trim().to_string();
-                                    if !crate::sftp::session::is_safe_entry_name(&name) {
-                                        window.push_notification(
-                                            Notification::error(
-                                                "名称不能为空，也不能是 .、..，且不能包含 /",
-                                            ),
-                                            cx,
-                                        );
-                                        return;
-                                    }
-                                    match std::fs::create_dir(dir.join(name)) {
-                                        Ok(()) => {
-                                            local.update(cx, |pane, cx| pane.reload(cx));
-                                            window.push_notification(
-                                                Notification::success("目录已创建"),
-                                                cx,
-                                            );
-                                            window.close_dialog(cx);
-                                        }
-                                        Err(err) => window.push_notification(
-                                            Notification::error(format!("创建目录失败：{err}")),
-                                            cx,
-                                        ),
-                                    }
-                                }),
-                        ),
-                )
-        });
+        open_create_entry_dialog(
+            kind.local_title(),
+            kind.placeholder(),
+            kind.local_cancel_id(),
+            kind.local_ok_id(),
+            window,
+            cx,
+            move |name, window, cx| match create_local_entry(&dir.join(&name), kind) {
+                Ok(()) => {
+                    local.update(cx, |pane, cx| pane.reload(cx));
+                    window.push_notification(Notification::success(kind.local_success()), cx);
+                    true
+                }
+                Err(message) => {
+                    window.push_notification(Notification::error(message), cx);
+                    false
+                }
+            },
+        );
     }
 
     fn open_rename_dialog(
@@ -2316,77 +2316,404 @@ impl Workspace {
         });
     }
 
+    /// 远端右键菜单「新建文件」。
+    pub fn new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_remote_create_dialog(CreateEntryKind::File, window, cx);
+    }
+
     /// 远端右键菜单「新建目录」。
     pub fn new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_remote_create_dialog(CreateEntryKind::Folder, window, cx);
+    }
+
+    fn open_remote_create_dialog(
+        &mut self,
+        kind: CreateEntryKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.state != SessionState::Connected {
             self.warn("请先连接服务器", cx);
             return;
         }
 
         let dir = self.remote.read(cx).path().to_string();
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("新目录名称"));
         let sender = self.worker.sender();
-        let focus_on_mount = Rc::new(Cell::new(true));
-
-        window.open_dialog(cx, move |dialog, window, cx| {
-            let input = input.clone();
-            let sender = sender.clone();
-            let dir = dir.clone();
-            let focus_on_mount = focus_on_mount.clone();
-
-            if focus_on_mount.replace(false) {
-                let input = input.clone();
-                window.defer(cx, move |window, cx| {
-                    input.focus_handle(cx).focus(window, cx);
-                });
-            }
-
-            dialog
-                .title("新建目录")
-                .child(Input::new(&input).w_full())
-                .footer(
-                    h_flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            Button::new("new-folder-cancel")
-                                .label("取消")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("new-folder-ok")
-                                .primary()
-                                .label("创建")
-                                .on_click(move |_, window, cx| {
-                                    let name = input.read(cx).value().trim().to_string();
-                                    if !crate::sftp::session::is_safe_entry_name(&name) {
-                                        window.push_notification(
-                                            Notification::error(
-                                                "名称不能为空，也不能是 .、..，且不能包含 /",
-                                            ),
-                                            cx,
-                                        );
-                                        return;
-                                    }
-                                    let _ = sender.send(SftpCommand::Mkdir {
-                                        path: join_remote(&dir, &name),
-                                    });
-                                    window.close_dialog(cx);
-                                }),
-                        ),
-                )
-        });
+        open_create_entry_dialog(
+            kind.remote_title(),
+            kind.placeholder(),
+            kind.remote_cancel_id(),
+            kind.remote_ok_id(),
+            window,
+            cx,
+            move |name, _, _| {
+                let path = join_remote(&dir, &name);
+                let command = match kind {
+                    CreateEntryKind::File => SftpCommand::CreateFile { path },
+                    CreateEntryKind::Folder => SftpCommand::Mkdir { path },
+                };
+                let _ = sender.send(command);
+                true
+            },
+        );
     }
 
     // -----------------------------------------------------------------------
     // 渲染
     // -----------------------------------------------------------------------
 
-    fn render_split(&self) -> AnyElement {
+    fn render_remote_empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+
+        if self.state == SessionState::Connecting {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .p_6()
+                .bg(theme.background)
+                .child(Spinner::new().with_size(px(28.)).color(theme.primary))
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("正在建立安全连接…"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("正在握手并验证服务器身份，请稍候"),
+                )
+                .into_any_element();
+        }
+
+        let mut profiles = self.profiles.clone();
+        store::sort_profiles_for_display(&mut profiles);
+        let preview_profiles: Vec<SavedProfile> = profiles.into_iter().take(6).collect();
+        let discovered = self.discovered_devices.clone();
+
+        v_flex()
+            .id("remote-empty-state")
+            .size_full()
+            .overflow_y_scrollbar()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(theme.background)
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(520.))
+                    .gap_5()
+                    .child(
+                        v_flex()
+                            .items_center()
+                            .gap_2()
+                            .text_center()
+                            .child(
+                                div()
+                                    .size(px(48.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(12.))
+                                    .bg(theme.primary.opacity(0.12))
+                                    .border_1()
+                                    .border_color(theme.primary.opacity(0.25))
+                                    .child(
+                                        Icon::new(IconName::Server)
+                                            .size(px(22.))
+                                            .text_color(theme.primary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("连接到远程服务器"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("选择收藏或局域网设备一键连接，或在顶部工具栏填写主机信息"),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.muted_foreground)
+                                            .child("快速连接 · 收藏"),
+                                    )
+                                    .child(
+                                        Button::new("empty-manage-favorites")
+                                            .link()
+                                            .xsmall()
+                                            .compact()
+                                            .label("管理收藏…")
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.emit(WorkspaceEvent::OpenFavorites);
+                                            })),
+                                    ),
+                            )
+                            .when(preview_profiles.is_empty(), |this| {
+                                this.child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_center()
+                                        .px_4()
+                                        .py_4()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.secondary.opacity(0.35))
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("暂无已保存的连接，首次成功连接后将自动收藏"),
+                                )
+                            })
+                            .when(!preview_profiles.is_empty(), |this| {
+                                this.child(v_flex().w_full().gap_1p5().children(
+                                    preview_profiles.into_iter().enumerate().map(|(ix, profile)| {
+                                        let connect_profile = profile.clone();
+                                        let title = profile.title();
+                                        let endpoint = profile.endpoint_label();
+                                        let auth_label = match profile.auth {
+                                            SavedAuth::Password => "密码",
+                                            SavedAuth::Key { .. } => "私钥",
+                                        };
+                                        let leading_icon = if profile.pinned {
+                                            IconName::Star
+                                        } else if matches!(profile.auth, SavedAuth::Key { .. }) {
+                                            IconName::KeyRound
+                                        } else {
+                                            IconName::Lock
+                                        };
+                                        div()
+                                            .id(("empty-profile", ix))
+                                            .w_full()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_lg()
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .bg(theme.secondary.opacity(0.35))
+                                            .hover(|style| {
+                                                style
+                                                    .bg(theme.secondary)
+                                                    .border_color(theme.primary.opacity(0.5))
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(WorkspaceEvent::ConnectProfile(
+                                                    connect_profile.clone(),
+                                                ));
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .justify_between()
+                                                    .gap_3()
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_2p5()
+                                                            .child(
+                                                                Icon::new(leading_icon)
+                                                                    .small()
+                                                                    .text_color(if profile.pinned {
+                                                                        theme.warning
+                                                                    } else {
+                                                                        theme.primary
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                v_flex()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .gap_0p5()
+                                                                    .child(
+                                                                        div()
+                                                                            .truncate()
+                                                                            .text_sm()
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
+                                                                            )
+                                                                            .child(SharedString::from(
+                                                                                title,
+                                                                            )),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .truncate()
+                                                                            .text_xs()
+                                                                            .font_family(
+                                                                                theme
+                                                                                    .mono_font_family
+                                                                                    .clone(),
+                                                                            )
+                                                                            .text_color(
+                                                                                theme
+                                                                                    .muted_foreground,
+                                                                            )
+                                                                            .child(SharedString::from(
+                                                                                endpoint,
+                                                                            )),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_shrink_0()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded(px(4.))
+                                                                    .bg(theme.primary.opacity(0.12))
+                                                                    .text_xs()
+                                                                    .text_color(theme.primary)
+                                                                    .child(profile.protocol.label()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded(px(4.))
+                                                                    .bg(theme.muted)
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .child(auth_label),
+                                                            )
+                                                            .child(
+                                                                Icon::new(IconName::ChevronRight)
+                                                                    .xsmall()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    ),
+                                                            ),
+                                                    ),
+                                            )
+                                    }),
+                                ))
+                            }),
+                    )
+                    .when(!discovered.is_empty(), |this| {
+                        this.child(
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.muted_foreground)
+                                        .child("局域网在线设备"),
+                                )
+                                .child(v_flex().w_full().gap_1p5().children(
+                                    discovered.into_iter().enumerate().map(|(ix, device)| {
+                                        let select_device = device.clone();
+                                        div()
+                                            .id(("empty-device", ix))
+                                            .w_full()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_lg()
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .bg(theme.secondary.opacity(0.35))
+                                            .hover(|style| {
+                                                style
+                                                    .bg(theme.secondary)
+                                                    .border_color(theme.primary.opacity(0.5))
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(WorkspaceEvent::SelectDiscovered(
+                                                    select_device.clone(),
+                                                ));
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .gap_3()
+                                                    .child(
+                                                        h_flex()
+                                                            .min_w_0()
+                                                            .gap_2p5()
+                                                            .child(
+                                                                div()
+                                                                    .size(px(8.))
+                                                                    .flex_shrink_0()
+                                                                    .rounded_full()
+                                                                    .bg(theme.success),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_sm()
+                                                                    .font_weight(
+                                                                        FontWeight::MEDIUM,
+                                                                    )
+                                                                    .child(SharedString::from(
+                                                                        device.display_name(),
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_xs()
+                                                            .font_family(
+                                                                theme.mono_font_family.clone(),
+                                                            )
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(SharedString::from(
+                                                                device.display_label(),
+                                                            )),
+                                                    ),
+                                            )
+                                    }),
+                                )),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_center()
+                            .gap_4()
+                            .pt_1()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("拖入文件即刻上传")
+                            .child("·")
+                            .child("双击远程文件编辑")
+                            .child("·")
+                            .child("自动断点续传"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_split(&self, cx: &mut Context<Self>) -> AnyElement {
         let remote = if self.state == SessionState::Connected {
             self.remote.clone().into_any_element()
         } else {
-            div().size_full().into_any_element()
+            self.render_remote_empty_state(cx)
         };
 
         h_resizable("workspace-horizontal")
@@ -2421,12 +2748,19 @@ impl Workspace {
             .py_1p5()
             .border_t_1()
             .border_color(theme.border)
-            .bg(theme.muted.opacity(0.35))
+            .bg(theme.table_head)
             .child(
                 h_flex()
-                    .gap_1p5()
+                    .gap_2()
                     .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .text_color(if active > 0 {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .when(active > 0, |this| {
+                        this.child(div().size(px(6.)).rounded_full().bg(theme.primary))
+                    })
                     .child(IconName::ListChecks)
                     .child(SharedString::from(label)),
             )
@@ -2435,7 +2769,8 @@ impl Workspace {
                     .ghost()
                     .xsmall()
                     .icon(IconName::ChevronUp)
-                    .tooltip("展开队列")
+                    .label("展开")
+                    .tooltip("展开传输队列")
                     .on_click(
                         cx.listener(|workspace, _, _, cx| workspace.set_collapsed(false, cx)),
                     ),
@@ -2525,7 +2860,7 @@ fn open_external_editor(local: &Path, editor_path: Option<&Path>, cx: &App) -> R
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let split = self.render_split();
+        let split = self.render_split(cx);
 
         if self.collapsed {
             let bar = self.render_collapsed_bar(cx);
@@ -2700,6 +3035,154 @@ fn folder_names(targets: &[FolderTarget]) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreateEntryKind {
+    File,
+    Folder,
+}
+
+impl CreateEntryKind {
+    fn local_title(self) -> &'static str {
+        match self {
+            CreateEntryKind::File => "新建本地文件",
+            CreateEntryKind::Folder => "新建本地目录",
+        }
+    }
+
+    fn remote_title(self) -> &'static str {
+        match self {
+            CreateEntryKind::File => "新建文件",
+            CreateEntryKind::Folder => "新建目录",
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            CreateEntryKind::File => "新文件名称",
+            CreateEntryKind::Folder => "新目录名称",
+        }
+    }
+
+    fn local_success(self) -> &'static str {
+        match self {
+            CreateEntryKind::File => "文件已创建",
+            CreateEntryKind::Folder => "目录已创建",
+        }
+    }
+
+    fn local_cancel_id(self) -> &'static str {
+        match self {
+            CreateEntryKind::File => "local-new-file-cancel",
+            CreateEntryKind::Folder => "local-new-folder-cancel",
+        }
+    }
+
+    fn local_ok_id(self) -> &'static str {
+        match self {
+            CreateEntryKind::File => "local-new-file-ok",
+            CreateEntryKind::Folder => "local-new-folder-ok",
+        }
+    }
+
+    fn remote_cancel_id(self) -> &'static str {
+        match self {
+            CreateEntryKind::File => "new-file-cancel",
+            CreateEntryKind::Folder => "new-folder-cancel",
+        }
+    }
+
+    fn remote_ok_id(self) -> &'static str {
+        match self {
+            CreateEntryKind::File => "new-file-ok",
+            CreateEntryKind::Folder => "new-folder-ok",
+        }
+    }
+}
+
+fn create_local_entry(path: &Path, kind: CreateEntryKind) -> Result<(), String> {
+    let result = match kind {
+        CreateEntryKind::File => std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map(|_| ()),
+        CreateEntryKind::Folder => std::fs::create_dir(path),
+    };
+    result.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            "目标名称已经存在".to_string()
+        } else {
+            match kind {
+                CreateEntryKind::File => format!("创建文件失败：{err}"),
+                CreateEntryKind::Folder => format!("创建目录失败：{err}"),
+            }
+        }
+    })
+}
+
+type CreateEntrySubmit = Rc<dyn Fn(String, &mut Window, &mut App) -> bool>;
+
+fn open_create_entry_dialog(
+    title: &'static str,
+    placeholder: &'static str,
+    cancel_id: &'static str,
+    ok_id: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+    on_submit: impl Fn(String, &mut Window, &mut App) -> bool + 'static,
+) {
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+    let focus_on_mount = Rc::new(Cell::new(true));
+    let on_submit: CreateEntrySubmit = Rc::new(on_submit);
+
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let input = input.clone();
+        let focus_on_mount = focus_on_mount.clone();
+        let on_submit = on_submit.clone();
+
+        if focus_on_mount.replace(false) {
+            let input = input.clone();
+            window.defer(cx, move |window, cx| {
+                input.focus_handle(cx).focus(window, cx);
+            });
+        }
+
+        dialog
+            .title(title)
+            .child(Input::new(&input).w_full())
+            .footer(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new(cancel_id)
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new(ok_id)
+                            .primary()
+                            .label("创建")
+                            .on_click(move |_, window, cx| {
+                                let name = input.read(cx).value().trim().to_string();
+                                if !crate::sftp::session::is_safe_entry_name(&name) {
+                                    window.push_notification(
+                                        Notification::error(
+                                            "名称不能为空，也不能是 .、..，且不能包含 /",
+                                        ),
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                if on_submit(name, window, cx) {
+                                    window.close_dialog(cx);
+                                }
+                            }),
+                    ),
+            )
+    });
+}
+
 #[cfg(test)]
 mod tests {
     // 见 `file_pane.rs` 里的同名说明：`use super::*` 会把 gpui 的 `test` 宏
@@ -2707,6 +3190,25 @@ mod tests {
     use ::core::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn create_local_entry_creates_empty_file_without_overwriting() {
+        let root = std::env::temp_dir().join(format!("blip-create-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("建临时目录");
+
+        let new_file = root.join("notes.txt");
+        create_local_entry(&new_file, CreateEntryKind::File).expect("新建空文件应成功");
+        assert_eq!(std::fs::read(&new_file).expect("读取新建文件"), b"");
+
+        std::fs::write(&new_file, b"keep").expect("写入内容");
+        let err = create_local_entry(&new_file, CreateEntryKind::File)
+            .expect_err("同名文件已存在时不能覆盖");
+        assert_eq!(err, "目标名称已经存在");
+        assert_eq!(std::fs::read(&new_file).expect("原内容应保留"), b"keep");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn split_dropped_separates_files_and_directories() {

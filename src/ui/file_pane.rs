@@ -18,7 +18,7 @@ use std::{
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, InteractiveElementExt as _, Selectable as _, Sizable as _,
+    ActiveTheme as _, Icon, InteractiveElementExt as _, Selectable as _, Sizable as _,
     breadcrumb::{Breadcrumb, BreadcrumbItem},
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -71,6 +71,8 @@ pub enum FileAction {
     RevealInFileManager,
     Rename,
     Delete,
+    /// 在当前面板目录下建文件。与右键落在哪一行无关。
+    NewFile,
     /// 在当前面板目录下建目录。与右键落在哪一行无关。
     NewFolder,
     /// 重新读当前目录。纯面板本地动作，不惊动上层。
@@ -90,7 +92,7 @@ pub enum FilePaneEvent {
         entries: Vec<FileEntry>,
         action: FileAction,
     },
-    /// 右键菜单选了不针对条目的动作（目前只有「新建目录」）。
+    /// 右键菜单选了不针对条目的动作（如「新建文件」「新建目录」）。
     PaneAction(FileAction),
     /// 外部文件被拖到面板上（Finder 拖拽释放）。只可能来自远端面板。
     DropFiles(Vec<std::path::PathBuf>),
@@ -672,7 +674,9 @@ impl FilePane {
     /// 所以在这里就地处理；其余动作都交给上层翻译成网络指令。
     fn request(&mut self, action: FileAction, entry: FileEntry, cx: &mut Context<Self>) {
         match action {
-            FileAction::Refresh | FileAction::NewFolder => self.request_pane(action, cx),
+            FileAction::Refresh | FileAction::NewFile | FileAction::NewFolder => {
+                self.request_pane(action, cx)
+            }
             FileAction::Upload
             | FileAction::Download
             | FileAction::Edit
@@ -704,7 +708,7 @@ impl FilePane {
     fn request_pane(&mut self, action: FileAction, cx: &mut Context<Self>) {
         match action {
             FileAction::Refresh => self.reload(cx),
-            FileAction::NewFolder => cx.emit(FilePaneEvent::PaneAction(action)),
+            FileAction::NewFile | FileAction::NewFolder => cx.emit(FilePaneEvent::PaneAction(action)),
             _ => {}
         }
     }
@@ -842,6 +846,11 @@ impl FilePane {
         let current_path = self.path.clone();
         let choose_directory = weak.clone();
 
+        let (side_label, side_icon) = match self.side {
+            PaneSide::Local => ("本地", IconName::HardDrive),
+            PaneSide::Remote => ("远端", IconName::Server),
+        };
+
         h_flex()
             .w_full()
             .justify_between()
@@ -850,16 +859,36 @@ impl FilePane {
             .py_1p5()
             .border_b_1()
             .border_color(theme.border)
-            .bg(theme.muted.opacity(0.35))
+            .bg(theme.table_head)
             .child(
                 h_flex()
-                    .gap_1p5()
+                    .gap_2()
                     .flex_1()
                     .min_w_0()
-                    .child(match self.side {
-                        PaneSide::Local => IconName::HardDrive,
-                        PaneSide::Remote => IconName::Server,
-                    })
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(self.side == PaneSide::Remote && self.online, |this| {
+                                this.child(div().size(px(6.)).rounded_full().bg(theme.success))
+                            })
+                            .child(Icon::new(side_icon).xsmall().text_color(
+                                if self.side == PaneSide::Remote && self.online {
+                                    theme.primary
+                                } else {
+                                    theme.muted_foreground
+                                },
+                            ))
+                            .child(side_label),
+                    )
                     .child(
                         div()
                             .id(("pane-address", pane_ix))
@@ -1170,6 +1199,10 @@ pub struct FileTable {
 }
 
 impl FileTable {
+    fn file_extension(name: &str) -> Option<&str> {
+        Path::new(name).extension().and_then(|ext| ext.to_str())
+    }
+
     fn icon_for(entry: &FileEntry) -> IconName {
         if is_parent_row(entry) {
             return IconName::CornerLeftUp;
@@ -1177,7 +1210,64 @@ impl FileTable {
         match entry.kind {
             EntryKind::Directory => IconName::Folder,
             EntryKind::Symlink => IconName::Link,
-            EntryKind::File => IconName::File,
+            EntryKind::File => {
+                let ext = Self::file_extension(&entry.name).map(|s| s.to_ascii_lowercase());
+                match ext.as_deref() {
+                    Some(
+                        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "dmg"
+                        | "iso",
+                    ) => IconName::FileArchive,
+                    Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "heic") => {
+                        IconName::FileImage
+                    }
+                    Some("mp4" | "mov" | "mkv" | "avi" | "webm") => IconName::FileVideoCamera,
+                    Some("mp3" | "wav" | "flac" | "aac" | "ogg") => IconName::FileMusic,
+                    Some("csv" | "xls" | "xlsx") => IconName::FileSpreadsheet,
+                    Some("pem" | "key" | "pub" | "crt" | "cer" | "p12") => IconName::FileKey,
+                    Some(
+                        "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java" | "c" | "cpp"
+                        | "h" | "hpp" | "swift" | "kt" | "sh" | "bash" | "zsh" | "html" | "css"
+                        | "scss" | "sql" | "toml" | "yaml" | "yml" | "json" | "xml" | "env"
+                        | "lock",
+                    ) => IconName::FileCode,
+                    Some("md" | "txt" | "log" | "pdf" | "doc" | "docx" | "conf" | "ini") => {
+                        IconName::FileText
+                    }
+                    _ => IconName::File,
+                }
+            }
+        }
+    }
+
+    fn icon_color(entry: &FileEntry, theme: &gpui_kit::component::Theme) -> Hsla {
+        if is_parent_row(entry) {
+            return theme.muted_foreground;
+        }
+        match entry.kind {
+            EntryKind::Directory => theme.primary,
+            EntryKind::Symlink => theme.cyan,
+            EntryKind::File => {
+                let ext = Self::file_extension(&entry.name).map(|s| s.to_ascii_lowercase());
+                match ext.as_deref() {
+                    Some(
+                        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "dmg"
+                        | "iso",
+                    ) => theme.yellow,
+                    Some(
+                        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "heic"
+                        | "mp4" | "mov" | "mkv" | "avi" | "webm" | "mp3" | "wav" | "flac"
+                        | "aac" | "ogg",
+                    ) => theme.magenta,
+                    Some("pem" | "key" | "pub" | "crt" | "cer" | "p12") => theme.warning,
+                    Some(
+                        "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java" | "c" | "cpp"
+                        | "h" | "hpp" | "swift" | "kt" | "sh" | "bash" | "zsh" | "html" | "css"
+                        | "scss" | "sql" | "toml" | "yaml" | "yml" | "json" | "xml" | "env"
+                        | "lock",
+                    ) => theme.green,
+                    _ => theme.muted_foreground,
+                }
+            }
         }
     }
 
@@ -1299,12 +1389,20 @@ pub struct MenuSpec {
 
 /// 面板空白区域的右键菜单：动作只针对当前目录，不借用任何文件条目。
 pub fn pane_menu_spec(side: PaneSide, online: bool) -> Vec<MenuSpec> {
+    let disabled = side == PaneSide::Remote && !online;
     vec![
+        MenuSpec {
+            label: "新建文件…",
+            icon: IconName::FilePlus,
+            action: FileAction::NewFile,
+            disabled,
+            separator_before: false,
+        },
         MenuSpec {
             label: "新建目录…",
             icon: IconName::FolderPlus,
             action: FileAction::NewFolder,
-            disabled: side == PaneSide::Remote && !online,
+            disabled,
             separator_before: false,
         },
         MenuSpec {
@@ -1321,14 +1419,14 @@ pub fn pane_menu_spec(side: PaneSide, online: bool) -> Vec<MenuSpec> {
 ///
 /// 这里承接了原先工具栏上那一排按钮（上传 / 下载 / 新建目录 / 删除 / 刷新）：
 ///
-/// * 本地：上传 / 编辑 / 在文件管理器中显示 / 复制路径 / 新建目录 / 重命名 /
+/// * 本地：上传 / 编辑 / 在文件管理器中显示 / 复制路径 / 新建文件 / 新建目录 / 重命名 /
 ///   移到系统回收站 / 刷新；
 /// * 远端：`下载到当前本地目录`（目录则是 `下载文件夹到当前本地目录`）/
-///   编辑 / 复制路径 / 新建目录 / 重命名 / 永久删除 / 刷新。
+///   编辑 / 复制路径 / 新建文件 / 新建目录 / 重命名 / 永久删除 / 刷新。
 ///
 /// 两侧的目录都能整棵递归传：worker 侧一边递归建目录 + 上传，另一边递归
 /// 建本地目录 + 下载。未连接时网络动作置灰。
-/// `..` 行不给条目级动作，但仍给面板级动作（新建目录 / 刷新）——
+/// `..` 行不给条目级动作，但仍给面板级动作（新建文件 / 新建目录 / 刷新）——
 /// 空目录里右键就只剩这一行可点，不能让它变成死路。
 pub fn menu_spec(side: PaneSide, online: bool, entry: &FileEntry) -> Vec<MenuSpec> {
     let offline = !online;
@@ -1388,11 +1486,18 @@ pub fn menu_spec(side: PaneSide, online: bool, entry: &FileEntry) -> Vec<MenuSpe
                 });
             }
             items.push(MenuSpec {
+                label: "新建文件…",
+                icon: IconName::FilePlus,
+                action: FileAction::NewFile,
+                disabled: false,
+                separator_before: is_entry,
+            });
+            items.push(MenuSpec {
                 label: "新建目录…",
                 icon: IconName::FolderPlus,
                 action: FileAction::NewFolder,
                 disabled: false,
-                separator_before: is_entry,
+                separator_before: false,
             });
             if is_entry {
                 items.push(MenuSpec {
@@ -1446,11 +1551,18 @@ pub fn menu_spec(side: PaneSide, online: bool, entry: &FileEntry) -> Vec<MenuSpe
                 });
             }
             items.push(MenuSpec {
+                label: "新建文件…",
+                icon: IconName::FilePlus,
+                action: FileAction::NewFile,
+                disabled: offline,
+                separator_before: is_entry,
+            });
+            items.push(MenuSpec {
                 label: "新建目录…",
                 icon: IconName::FolderPlus,
                 action: FileAction::NewFolder,
                 disabled: offline,
-                separator_before: is_entry,
+                separator_before: false,
             });
             if is_entry {
                 items.push(MenuSpec {
@@ -1615,10 +1727,15 @@ impl TableDelegate for FileTable {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
+        let theme = cx.theme().clone();
         let row_bounds = self.row_bounds.clone();
+        let selected = self.selected_rows.contains(&row_ix);
         div()
             .id(("row", row_ix))
             .relative()
+            .when(!selected && row_ix % 2 == 1, |this| {
+                this.bg(theme.table_even.opacity(0.45))
+            })
             .child(
                 canvas(
                     move |bounds, _, _| {
@@ -1629,12 +1746,13 @@ impl TableDelegate for FileTable {
                 .absolute()
                 .inset_0(),
             )
-            .when(self.selected_rows.contains(&row_ix), |this| {
+            .when(selected, |this| {
                 this.child(
                     div()
                         .absolute()
                         .inset_0()
-                        .bg(cx.theme().tokens.table_active),
+                        .bg(theme.tokens.table_active)
+                        .child(div().w(px(2.5)).h_full().bg(theme.primary)),
                 )
             })
     }
@@ -1653,14 +1771,33 @@ impl TableDelegate for FileTable {
 
         if let Some(entry) = entry {
             let parent_row = is_parent_row(&entry);
+            let is_hidden = entry.hidden && !parent_row;
+            let meta_color = if is_hidden {
+                theme.muted_foreground.opacity(0.75)
+            } else {
+                theme.muted_foreground
+            };
             match col_ix {
                 0 => {
-                    cell = cell.child(Self::icon_for(&entry)).child(
-                        div()
-                            .truncate()
-                            .when(parent_row, |this| this.text_color(theme.muted_foreground))
-                            .child(SharedString::from(entry.name.clone())),
-                    );
+                    let icon_color = if is_hidden {
+                        Self::icon_color(&entry, &theme).opacity(0.65)
+                    } else {
+                        Self::icon_color(&entry, &theme)
+                    };
+                    cell = cell
+                        .child(Icon::new(Self::icon_for(&entry)).small().text_color(icon_color))
+                        .child(
+                            div()
+                                .truncate()
+                                .when(entry.is_dir() && !parent_row, |this| {
+                                    this.font_weight(FontWeight::MEDIUM)
+                                })
+                                .when(parent_row, |this| this.text_color(theme.muted_foreground))
+                                .when(is_hidden, |this| {
+                                    this.text_color(theme.foreground.opacity(0.65))
+                                })
+                                .child(SharedString::from(entry.name.clone())),
+                        );
                 }
                 1 => {
                     let label = if entry.is_dir() {
@@ -1670,12 +1807,16 @@ impl TableDelegate for FileTable {
                     };
                     cell = cell
                         .justify_end()
-                        .text_color(theme.muted_foreground)
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .text_color(meta_color)
                         .child(SharedString::from(label));
                 }
                 2 => {
                     cell = cell
-                        .text_color(theme.muted_foreground)
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .text_color(meta_color)
                         .child(SharedString::from(if parent_row {
                             String::new()
                         } else {
@@ -1684,7 +1825,9 @@ impl TableDelegate for FileTable {
                 }
                 _ => {
                     cell = cell
-                        .text_color(theme.muted_foreground)
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .text_color(meta_color)
                         .child(SharedString::from(if parent_row {
                             String::new()
                         } else {
@@ -2138,7 +2281,7 @@ mod tests {
 
     #[::gpui::test]
     fn right_clicking_table_whitespace_opens_the_pane_menu(cx: &mut gpui::TestAppContext) {
-        let new_folder_requested = Rc::new(Cell::new(false));
+        let new_file_requested = Rc::new(Cell::new(false));
         cx.update(gpui_kit::init);
         let (pane, cx) = cx.add_window_view(|window, cx| {
             let mut pane = FilePane::new(PaneSide::Remote, "/home".to_string(), window, cx);
@@ -2151,9 +2294,9 @@ mod tests {
             pane
         });
         cx.update(|_, cx| {
-            let requested = new_folder_requested.clone();
+            let requested = new_file_requested.clone();
             cx.subscribe(&pane, move |_, event: &FilePaneEvent, _| {
-                if matches!(event, FilePaneEvent::PaneAction(FileAction::NewFolder)) {
+                if matches!(event, FilePaneEvent::PaneAction(FileAction::NewFile)) {
                     requested.set(true);
                 }
             })
@@ -2193,7 +2336,7 @@ mod tests {
         cx.simulate_mouse_move(first_item, None, Modifiers::default());
         cx.simulate_click(first_item, Modifiers::default());
         cx.run_until_parked();
-        assert!(new_folder_requested.get(), "面板菜单第一项应可点击");
+        assert!(new_file_requested.get(), "面板菜单第一项应可点击");
     }
 
     #[::gpui::test]
@@ -2429,6 +2572,7 @@ mod tests {
                 "编辑…",
                 "在文件管理器中显示",
                 "复制路径",
+                "新建文件…",
                 "新建目录…",
                 "重命名…",
                 "移到系统回收站",
@@ -2443,6 +2587,7 @@ mod tests {
                 FileAction::Edit,
                 FileAction::RevealInFileManager,
                 FileAction::CopyPath,
+                FileAction::NewFile,
                 FileAction::NewFolder,
                 FileAction::Rename,
                 FileAction::Delete,
@@ -2459,7 +2604,7 @@ mod tests {
         );
     }
 
-    /// 远端文件：下载 / 编辑 / 复制路径 / 新建目录 / 重命名 / 永久删除 / 刷新。
+    /// 远端文件：下载 / 编辑 / 复制路径 / 新建文件 / 新建目录 / 重命名 / 永久删除 / 刷新。
     #[test]
     fn remote_menu_lists_copy_path_and_file_management_actions() {
         let file = entry("a.txt", EntryKind::File);
@@ -2472,6 +2617,7 @@ mod tests {
                 "下载到当前本地目录",
                 "编辑…",
                 "复制路径",
+                "新建文件…",
                 "新建目录…",
                 "重命名…",
                 "永久删除",
@@ -2486,6 +2632,7 @@ mod tests {
                 FileAction::Download,
                 FileAction::Edit,
                 FileAction::CopyPath,
+                FileAction::NewFile,
                 FileAction::NewFolder,
                 FileAction::Rename,
                 FileAction::Delete,
@@ -2497,7 +2644,7 @@ mod tests {
         assert_eq!(
             spec.iter().filter(|item| item.separator_before).count(),
             4,
-            "复制路径、新建目录、永久删除和刷新各自按用途分组"
+            "复制路径、新建文件/目录、永久删除和刷新各自按用途分组"
         );
     }
 
@@ -2513,6 +2660,13 @@ mod tests {
         assert!(
             remote.iter().all(|item| item.action != FileAction::Edit),
             "目录不能用文本编辑器打开"
+        );
+        assert!(
+            remote
+                .iter()
+                .find(|item| item.action == FileAction::NewFile)
+                .is_some_and(|item| !item.disabled),
+            "新建文件与选中项无关"
         );
         assert!(
             remote
@@ -2584,7 +2738,7 @@ mod tests {
         assert_eq!(filter_entries(&[hidden], true).len(), 1);
     }
 
-    /// `..` 行不给条目级动作，但保留面板级动作（新建目录 / 刷新）——
+    /// `..` 行不给条目级动作，但保留面板级动作（新建文件 / 新建目录 / 刷新）——
     /// 空目录里只有这一行可右键，不能是死路。
     #[test]
     fn parent_row_only_offers_pane_actions() {
@@ -2592,14 +2746,16 @@ mod tests {
 
         let remote = menu_spec(PaneSide::Remote, true, &parent);
         let labels: Vec<_> = remote.iter().map(|item| item.label).collect();
-        assert_eq!(labels, ["新建目录…", "刷新列表"]);
+        assert_eq!(labels, ["新建文件…", "新建目录…", "刷新列表"]);
         assert!(!remote[0].separator_before, "第一项前不该有分隔线");
-        assert!(remote[1].separator_before);
+        assert!(!remote[1].separator_before);
+        assert!(remote[2].separator_before);
 
         let local = menu_spec(PaneSide::Local, true, &parent);
         let labels: Vec<_> = local.iter().map(|item| item.label).collect();
-        assert_eq!(labels, ["新建目录…", "刷新列表"]);
+        assert_eq!(labels, ["新建文件…", "新建目录…", "刷新列表"]);
         assert!(!local[0].separator_before, "第一项前不该有分隔线");
-        assert!(local[1].separator_before);
+        assert!(!local[1].separator_before);
+        assert!(local[2].separator_before);
     }
 }

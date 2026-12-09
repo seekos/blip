@@ -2,7 +2,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     progress::Progress,
@@ -21,6 +21,20 @@ fn format_speed(bytes_per_second: f64) -> String {
         return "—".to_string();
     }
     format!("{}/s", format_size(bytes_per_second as u64))
+}
+
+fn format_eta(remaining_bytes: u64, bytes_per_second: f64) -> Option<String> {
+    if remaining_bytes == 0 || !bytes_per_second.is_finite() || bytes_per_second < 1. {
+        return None;
+    }
+    let secs = (remaining_bytes as f64 / bytes_per_second).ceil() as u64;
+    if secs < 60 {
+        Some(format!("剩余 {secs} 秒"))
+    } else if secs < 3600 {
+        Some(format!("剩余 {} 分 {} 秒", secs / 60, secs % 60))
+    } else {
+        Some(format!("剩余 {} 小时 {} 分", secs / 3600, (secs % 3600) / 60))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,11 +325,15 @@ impl TransferQueue {
             .py_1p5()
             .border_b_1()
             .border_color(theme.border)
-            .bg(theme.muted.opacity(0.35))
+            .bg(theme.table_head)
             .child(
                 h_flex()
-                    .gap_1p5()
-                    .text_sm()
+                    .gap_2()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(active > 0, |this| {
+                        this.child(div().size(px(6.)).rounded_full().bg(theme.primary))
+                    })
                     .child(IconName::ListChecks)
                     .child(SharedString::from(if active > 0 {
                         format!("传输队列 · {active} 个进行中")
@@ -355,6 +373,7 @@ impl TransferQueue {
         let resuming = item.resumed_from > 0;
         // 进行中的任务点了先取消（要通知 worker）；已结束的直接从列表移除。
         let cancellable = item.is_active();
+        let ratio = item.ratio();
 
         let active_summary = item.active_files.first().map(|path| {
             let file_name = path.rsplit('/').next().unwrap_or(path);
@@ -367,24 +386,26 @@ impl TransferQueue {
         let (mut status_text, status_color) = match &item.status {
             TransferStatus::Queued => ("等待中".to_string(), theme.muted_foreground),
             TransferStatus::Awaiting => ("等待确认".to_string(), theme.warning),
-            TransferStatus::Running => (
-                if resuming {
-                    format!(
-                        "续传 {} / {} · {}/s",
-                        format_size(item.transferred),
-                        format_size(item.total),
-                        format_speed(item.speed)
-                    )
+            TransferStatus::Running => {
+                let speed = format_speed(item.speed);
+                let eta = if !item.streaming_total && item.total > item.transferred {
+                    format_eta(item.total - item.transferred, item.speed)
                 } else {
-                    format!(
-                        "{} / {} · {}/s",
-                        format_size(item.transferred),
-                        format_size(item.total),
-                        format_speed(item.speed)
-                    )
-                },
-                theme.muted_foreground,
-            ),
+                    None
+                };
+                let prefix = if resuming { "续传 " } else { "" };
+                let progress = format!(
+                    "{prefix}{} / {} ({:.0}%) · {speed}",
+                    format_size(item.transferred),
+                    format_size(item.total),
+                    ratio
+                );
+                let text = match eta {
+                    Some(eta) => format!("{progress} · {eta}"),
+                    None => progress,
+                };
+                (text, theme.muted_foreground)
+            }
             TransferStatus::Done => ("已完成".to_string(), theme.success),
             TransferStatus::Partial(message) => (format!("部分完成：{message}"), theme.warning),
             TransferStatus::Skipped => ("已跳过".to_string(), theme.muted_foreground),
@@ -413,24 +434,42 @@ impl TransferQueue {
             format!("{status_text}\n\n{}", item.active_files.join("\n"))
         };
 
+        let (direction_icon, badge_color) = match (&item.status, item.direction) {
+            (TransferStatus::Failed(_), TransferDirection::Upload) => {
+                (IconName::Upload, theme.danger)
+            }
+            (TransferStatus::Failed(_), TransferDirection::Download) => {
+                (IconName::Download, theme.danger)
+            }
+            (_, TransferDirection::Upload) => (IconName::Upload, theme.primary),
+            (_, TransferDirection::Download) => (IconName::Download, theme.success),
+        };
+
         h_flex()
             .w_full()
-            .h(px(52.))
+            .h(px(56.))
             .flex_shrink_0()
             .gap_3()
             .px_3()
-            .py_1p5()
+            .py_2()
             .border_b_1()
-            .border_color(theme.border.opacity(0.5))
-            .child(div().flex_shrink_0().child(match item.direction {
-                TransferDirection::Upload => IconName::Upload,
-                TransferDirection::Download => IconName::Download,
-            }))
+            .border_color(theme.border.opacity(0.6))
+            .child(
+                div()
+                    .size(px(28.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(badge_color.opacity(0.12))
+                    .child(Icon::new(direction_icon).small().text_color(badge_color)),
+            )
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_0p5()
+                    .gap_1p5()
                     .child(
                         h_flex()
                             .justify_between()
@@ -439,21 +478,22 @@ impl TransferQueue {
                                 h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap_1()
+                                    .gap_1p5()
                                     .child(
                                         div()
                                             .truncate()
                                             .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
                                             .child(SharedString::from(item.name.clone())),
                                     )
                                     .when(resuming, |this| {
                                         this.child(
                                             div()
                                                 .flex_shrink_0()
-                                                .px_1()
-                                                .rounded_md()
-                                                .border_1()
-                                                .border_color(theme.border)
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(4.))
+                                                .bg(theme.secondary)
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
                                                 .child(SharedString::from(format!(
@@ -467,9 +507,10 @@ impl TransferQueue {
                                 div()
                                     .id(("transfer-status", id))
                                     .flex_shrink_0()
-                                    .max_w(px(360.))
+                                    .max_w(px(420.))
                                     .truncate()
                                     .text_xs()
+                                    .font_family(theme.mono_font_family.clone())
                                     .text_color(status_color)
                                     .child(SharedString::from(status_text))
                                     .tooltip(move |window, cx| {
@@ -479,20 +520,17 @@ impl TransferQueue {
                     )
                     .child(
                         Progress::new(("transfer-progress", item.id))
-                            .with_size(px(2.))
-                            .value(item.ratio())
+                            .with_size(px(5.))
+                            .value(ratio)
                             .loading(
                                 item.streaming_total
                                     && matches!(item.status, TransferStatus::Running),
                             )
-                            .accessibility_label(format!(
-                                "{} 传输进度 {:.0}%",
-                                item.name,
-                                item.ratio()
-                            ))
+                            .accessibility_label(format!("{} 传输进度 {:.0}%", item.name, ratio))
                             .color(match item.status {
                                 TransferStatus::Failed(_) => theme.danger,
                                 TransferStatus::Done => theme.success,
+                                TransferStatus::Partial(_) => theme.warning,
                                 _ => theme.primary,
                             }),
                     ),

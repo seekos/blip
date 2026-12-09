@@ -388,6 +388,8 @@ pub enum SftpCommand {
     ReadText { path: String },
     /// 用应用内编辑器的内容安全替换远端文件。
     WriteText { path: String, content: String },
+    /// 新建空文件（若目标已存在则报错，不覆盖）。
+    CreateFile { path: String },
     /// 新建目录。
     Mkdir { path: String },
     /// 批量删除文件或目录。元组依次为远端路径、是否为目录；worker 会逐项处理并汇总结果。
@@ -409,6 +411,7 @@ pub enum SftpCommand {
 pub enum ErrorContext {
     Connect,
     List,
+    CreateFile,
     Mkdir,
     Remove,
     Rename,
@@ -423,6 +426,7 @@ impl ErrorContext {
         match self {
             ErrorContext::Connect => "connect",
             ErrorContext::List => "list",
+            ErrorContext::CreateFile => "create_file",
             ErrorContext::Mkdir => "mkdir",
             ErrorContext::Remove => "remove",
             ErrorContext::Rename => "rename",

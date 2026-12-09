@@ -34,11 +34,11 @@ use crate::discovery::DiscoveryService;
 use crate::http_share::HttpServer;
 use crate::session::store::{
     self, AppSettings, LanSftpPasswordMode, RemoteOpenBehavior, SavedAuth, SavedProfile,
+    ThemePreference,
 };
 use crate::sftp::lan_server::{ServerInfo, TransferActivity};
 use crate::sftp::types::{AuthMethod, RemoteProtocol, SessionConfig};
 use crate::ui::SessionState;
-use crate::ui::file_pane::FilePane;
 use crate::ui::toolbar::{Toolbar, ToolbarEvent};
 use crate::ui::transfer_panel::TransferQueue;
 use crate::ui::workspace::{Workspace, WorkspaceEvent};
@@ -61,9 +61,7 @@ fn qr_code_image(value: &str) -> Result<(Arc<Image>, f32), String> {
 pub struct ScpApp {
     toolbar: Entity<Toolbar>,
     workspace: Entity<Workspace>,
-    /// 工作区里两个面板与队列的句柄，状态栏展示路径/任务数时用。
-    local: Entity<FilePane>,
-    remote: Entity<FilePane>,
+    /// 工作区里队列的句柄，状态栏展示任务数时用。
     transfers: Entity<TransferQueue>,
     profiles: Vec<SavedProfile>,
     settings: AppSettings,
@@ -94,6 +92,7 @@ struct SettingsDraft {
     profile_key_passphrase_visible: bool,
     profile_error: Option<SharedString>,
     feedback: Option<SettingsFeedback>,
+    theme_preference: ThemePreference,
     remote_open_behavior: RemoteOpenBehavior,
     editor_path: Option<PathBuf>,
     lan_sftp_root: Option<PathBuf>,
@@ -345,7 +344,10 @@ impl ScpApp {
                 if this
                     .update(cx, |app, cx| {
                         app.toolbar.update(cx, |toolbar, cx| {
-                            toolbar.set_discovered_devices(devices, cx)
+                            toolbar.set_discovered_devices(devices.clone(), cx)
+                        });
+                        app.workspace.update(cx, |workspace, cx| {
+                            workspace.set_discovered_devices(devices, cx)
                         });
                     })
                     .is_err()
@@ -364,15 +366,25 @@ impl ScpApp {
                 }
             }
         });
+        crate::ui::theme::apply_theme(settings.theme_preference, Some(window), cx);
         // 工作区在构造时就启动 SftpWorker 与事件泵。
-        let workspace = cx.new(|cx| Workspace::new(settings.clone(), window, cx));
+        let workspace = cx.new(|cx| {
+            let mut ws = Workspace::new(settings.clone(), window, cx);
+            ws.set_profiles(profiles.clone(), cx);
+            ws
+        });
 
-        let (local, remote, transfers) = {
-            let ws = workspace.read(cx);
-            (ws.local(), ws.remote(), ws.transfers())
-        };
+        let transfers = workspace.read(cx).transfers();
 
         let mut subscriptions = Vec::new();
+        let appearance_app = cx.entity().downgrade();
+        subscriptions.push(window.observe_window_appearance(move |window, cx| {
+            let _ = appearance_app.update(cx, |app, cx| {
+                if app.settings.theme_preference == ThemePreference::System {
+                    crate::ui::theme::apply_theme(ThemePreference::System, Some(window), cx);
+                }
+            });
+        }));
 
         // 工具栏 → 工作区 / 根实体。不回头动 toolbar（它正被更新）。
         //
@@ -409,8 +421,16 @@ impl ScpApp {
                 }
                 ToolbarEvent::ProfilesChanged(profiles) => {
                     app.profiles = profiles.clone();
+                    let synced = profiles.clone();
+                    app.workspace
+                        .update(cx, |workspace, cx| workspace.set_profiles(synced, cx));
                 }
-                ToolbarEvent::OpenSettings => app.open_settings(window, cx),
+                ToolbarEvent::OpenFavorites => {
+                    app.open_settings_tab(SettingsTab::Favorites, window, cx)
+                }
+                ToolbarEvent::OpenSettings => {
+                    app.open_settings_tab(SettingsTab::General, window, cx)
+                }
             },
         ));
 
@@ -459,6 +479,21 @@ impl ScpApp {
                             toolbar.finish_public_key_install(Err(message.clone()), cx)
                         });
                     }
+                    WorkspaceEvent::ConnectProfile(profile) => {
+                        let profile = profile.clone();
+                        app.toolbar.update(cx, |toolbar, cx| {
+                            toolbar.connect_profile(&profile, window, cx)
+                        });
+                    }
+                    WorkspaceEvent::SelectDiscovered(device) => {
+                        let device = device.clone();
+                        app.toolbar.update(cx, |toolbar, cx| {
+                            toolbar.select_discovered_device(&device, window, cx)
+                        });
+                    }
+                    WorkspaceEvent::OpenFavorites => {
+                        app.open_settings_tab(SettingsTab::Favorites, window, cx);
+                    }
                 }
             },
         ));
@@ -466,8 +501,6 @@ impl ScpApp {
         let mut app = Self {
             toolbar,
             workspace,
-            local,
-            remote,
             transfers,
             profiles,
             settings,
@@ -803,12 +836,15 @@ impl ScpApp {
             }
         }
 
+        crate::ui::theme::apply_theme(settings.theme_preference, Some(window), cx);
         self.profiles = profiles.clone();
         self.settings = settings.clone();
         self.toolbar
-            .update(cx, |toolbar, cx| toolbar.set_profiles(profiles, cx));
-        self.workspace
-            .update(cx, |workspace, cx| workspace.set_settings(settings, cx));
+            .update(cx, |toolbar, cx| toolbar.set_profiles(profiles.clone(), cx));
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.set_profiles(profiles, cx);
+            workspace.set_settings(settings, cx);
+        });
         self.prefill_last_profile(window, cx);
         if let Err(message) = &self.lan_server {
             window.push_notification(
@@ -1008,6 +1044,8 @@ impl ScpApp {
                                                     .rounded_md()
                                                     .border_1()
                                                     .border_color(theme.border)
+                                                    .bg(theme.secondary.opacity(0.4))
+                                                    .font_family(theme.mono_font_family.clone())
                                                     .text_sm()
                                                     .truncate()
                                                     .child(SharedString::from(command)),
@@ -1046,6 +1084,8 @@ impl ScpApp {
                                                     .rounded_md()
                                                     .border_1()
                                                     .border_color(theme.border)
+                                                    .bg(theme.secondary.opacity(0.4))
+                                                    .font_family(theme.mono_font_family.clone())
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .child(SharedString::from(password)),
@@ -1205,6 +1245,8 @@ impl ScpApp {
                                                     .rounded_md()
                                                     .border_1()
                                                     .border_color(theme.border)
+                                                    .bg(theme.secondary.opacity(0.4))
+                                                    .font_family(theme.mono_font_family.clone())
                                                     .text_sm()
                                                     .truncate()
                                                     .child(SharedString::from(url)),
@@ -1257,6 +1299,8 @@ impl ScpApp {
                                                     .rounded_md()
                                                     .border_1()
                                                     .border_color(theme.border)
+                                                    .bg(theme.secondary.opacity(0.4))
+                                                    .font_family(theme.mono_font_family.clone())
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .child(SharedString::from(password)),
@@ -1419,7 +1463,9 @@ impl ScpApp {
                     }
                     app.profiles = profiles.clone();
                     app.toolbar
-                        .update(cx, |toolbar, cx| toolbar.set_profiles(profiles, cx));
+                        .update(cx, |toolbar, cx| toolbar.set_profiles(profiles.clone(), cx));
+                    app.workspace
+                        .update(cx, |workspace, cx| workspace.set_profiles(profiles, cx));
                 }
                 Err(err) => {
                     log::warn!("自动保存收藏失败：{err}");
@@ -1488,7 +1534,9 @@ impl ScpApp {
         }
         self.profiles = profiles.clone();
         self.toolbar
-            .update(cx, |toolbar, cx| toolbar.set_profiles(profiles, cx));
+            .update(cx, |toolbar, cx| toolbar.set_profiles(profiles.clone(), cx));
+        self.workspace
+            .update(cx, |workspace, cx| workspace.set_profiles(profiles, cx));
     }
 
     /// 启动时把最近一次成功的连接填回表单。
@@ -1532,7 +1580,12 @@ impl ScpApp {
         window.set_window_title(&self.window_title(cx));
     }
 
-    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_settings_tab(
+        &mut self,
+        initial_tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let password_mode = self.settings.lan_sftp_password_mode;
         let profiles = self.toolbar.read(cx).profiles_for_display();
         let (manual_password, password_error) = match password_mode {
@@ -1587,7 +1640,7 @@ impl ScpApp {
                 .placeholder("留空则保留原密钥口令")
         });
         let draft = cx.new(|_| SettingsDraft {
-            active_tab: SettingsTab::Favorites,
+            active_tab: initial_tab,
             profiles,
             selected_profile: None,
             creating_profile: false,
@@ -1596,6 +1649,7 @@ impl ScpApp {
             profile_key_passphrase_visible: false,
             profile_error: None,
             feedback: None,
+            theme_preference: self.settings.theme_preference,
             remote_open_behavior: self.settings.remote_open_behavior,
             editor_path: self.settings.editor_path.clone(),
             lan_sftp_root: self.settings.lan_sftp_root.clone(),
@@ -1624,6 +1678,7 @@ impl ScpApp {
                 profile_key_passphrase_visible,
                 profile_error,
                 feedback,
+                theme_preference,
                 selected,
                 editor_path,
                 lan_sftp_root,
@@ -1643,6 +1698,7 @@ impl ScpApp {
                     snapshot.profile_key_passphrase_visible,
                     snapshot.profile_error.clone(),
                     snapshot.feedback.clone(),
+                    snapshot.theme_preference,
                     match snapshot.remote_open_behavior {
                         RemoteOpenBehavior::SystemDefault => 0,
                         RemoteOpenBehavior::CustomEditor => 1,
@@ -1657,6 +1713,7 @@ impl ScpApp {
                 )
             };
 
+            let theme_draft = draft.clone();
             let mode_draft = draft.clone();
             let browse_draft = draft.clone();
             let browse_share_draft = draft.clone();
@@ -2448,16 +2505,67 @@ impl ScpApp {
                         .when(active_tab == SettingsTab::Favorites, |this| {
                             this.child(favorites)
                         })
-                        .when(active_tab == SettingsTab::General, |this| this.child(
+                        .when(active_tab == SettingsTab::General, |this| {
+                            let theme_index = match theme_preference {
+                                ThemePreference::System => 0,
+                                ThemePreference::Light => 1,
+                                ThemePreference::Dark => 2,
+                            };
+                            this.child(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()
-                                .gap_2()
+                                .gap_3()
                                 .overflow_y_scrollbar()
                                 .child(
                                     v_flex()
                                         .gap_2()
+                                        .p_3()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.secondary.opacity(0.25))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("外观主题"),
+                                        )
+                                        .child(
+                                            RadioGroup::horizontal("theme-preference")
+                                                .selected_index(Some(theme_index))
+                                                .on_click(move |index, _, cx| {
+                                                    theme_draft.update(cx, |draft, cx| {
+                                                        draft.theme_preference = match *index {
+                                                            1 => ThemePreference::Light,
+                                                            2 => ThemePreference::Dark,
+                                                            _ => ThemePreference::System,
+                                                        };
+                                                        draft.error = None;
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .child(
+                                                    Radio::new("theme-system")
+                                                        .label("跟随系统"),
+                                                )
+                                                .child(
+                                                    Radio::new("theme-light").label("浅色"),
+                                                )
+                                                .child(
+                                                    Radio::new("theme-dark").label("深色"),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_2()
+                                        .p_3()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.secondary.opacity(0.25))
                                         .child(
                                             div()
                                                 .text_sm()
@@ -2573,21 +2681,23 @@ impl ScpApp {
                                         )
                                     },
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(
-                                            "外部编辑器会先把文件放入编辑缓存，打开后监测保存并自动同步到远程；内置编辑器单文件上限 2 MiB。",
-                                        ),
-                                ),
-                        )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(
+                                                "外部编辑器会先把文件放入编辑缓存，打开后监测保存并自动同步到远程；内置编辑器单文件上限 2 MiB。",
+                                            ),
+                                    ),
+                                )
                         .child(
                             v_flex()
                                 .gap_2()
-                                .pt_3()
-                                .border_t_1()
+                                .p_3()
+                                .rounded_lg()
+                                .border_1()
                                 .border_color(theme.border)
+                                .bg(theme.secondary.opacity(0.25))
                                 .child(
                                     div()
                                         .text_sm()
@@ -2879,7 +2989,8 @@ impl ScpApp {
                         .when_some(error, |this, error| {
                             this.child(div().text_xs().text_color(theme.danger).child(error))
                         }),
-                ))
+                    )
+                })
                         .when_some(feedback, |this, feedback| {
                             let alert = match feedback {
                                 SettingsFeedback::Success(message) => {
@@ -2927,6 +3038,7 @@ impl ScpApp {
                                         cx.notify();
                                     });
                                     let (
+                                        theme_preference,
                                         behavior,
                                         editor_path,
                                         lan_sftp_root,
@@ -2934,6 +3046,7 @@ impl ScpApp {
                                     ) = {
                                         let snapshot = save_draft.read(cx);
                                         (
+                                            snapshot.theme_preference,
                                             snapshot.remote_open_behavior,
                                             snapshot.editor_path.clone(),
                                             snapshot.lan_sftp_root.clone(),
@@ -3062,6 +3175,7 @@ impl ScpApp {
                                             None
                                         };
                                     let settings = AppSettings {
+                                        theme_preference,
                                         remote_open_behavior: behavior,
                                         editor_path,
                                         discovery_username,
@@ -3142,6 +3256,11 @@ impl ScpApp {
                                                 apply_errors.push(format!("HTTP：{message}"));
                                             }
                                             app.settings = settings.clone();
+                                            crate::ui::theme::apply_theme(
+                                                settings.theme_preference,
+                                                None,
+                                                cx,
+                                            );
                                             if let Some(discovery) = &app._discovery {
                                                 if let Err(message) = discovery
                                                     .set_discovery_port(settings.discovery_port)
@@ -3811,13 +3930,27 @@ impl ScpApp {
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let local_path = self.local.read(cx).path().to_string();
-        let remote_path = self.remote.read(cx).path().to_string();
         let active = self.transfers.read(cx).active_count();
         let (last_error, upload_sources, upload_concurrency) = {
             let workspace = self.workspace.read(cx);
             let (upload_sources, upload_concurrency) = workspace.upload_pool_status();
             (workspace.last_error(), upload_sources, upload_concurrency)
+        };
+        let toolbar = self.toolbar.read(cx);
+        let session_state = toolbar.state();
+        let snapshot = toolbar.snapshot(cx);
+        let (session_dot, session_label) = match session_state {
+            SessionState::Connected => (
+                theme.success,
+                format!(
+                    "{} · {}@{}",
+                    snapshot.protocol.label(),
+                    snapshot.username,
+                    snapshot.host
+                ),
+            ),
+            SessionState::Connecting => (theme.warning, "正在连接…".to_string()),
+            SessionState::Disconnected => (theme.muted_foreground, "未连接".to_string()),
         };
 
         h_flex()
@@ -3828,121 +3961,141 @@ impl ScpApp {
             .px_4()
             .py_1()
             .border_t_1()
-            .border_color(theme.border)
+            .border_color(theme.status_bar_border)
+            .bg(theme.status_bar)
             .text_xs()
             .text_color(theme.muted_foreground)
             .child(
-                div()
+                h_flex()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .child(SharedString::from(format!("本地 · {local_path}"))),
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .child(div().size(px(6.)).rounded_full().bg(session_dot))
+                            .child(SharedString::from(session_label)),
+                    )
+                    .child(div().w(px(1.)).h(px(12.)).bg(theme.border))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(if active > 0 {
+                                theme.primary
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(SharedString::from(if active > 0 {
+                                format!("{active} 个传输进行中")
+                            } else {
+                                "队列空闲".to_string()
+                            })),
+                    )
+                    .when(!upload_sources.is_empty(), |this| {
+                        let upload_links = upload_sources.len();
+                        let tooltip = format!(
+                            "上传连接：\n{}\n\n当前总并发上限：{upload_concurrency} 路",
+                            upload_sources.join("\n")
+                        );
+                        this.child(div().w(px(1.)).h(px(12.)).bg(theme.border))
+                            .child(
+                                div()
+                                    .id("upload-pool-status")
+                                    .flex_shrink_0()
+                                    .text_color(if upload_links > 1 {
+                                        theme.success
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(SharedString::from(format!(
+                                        "上传 {upload_links} 链路 · {upload_concurrency} 路"
+                                    )))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tooltip.clone()).build(window, cx)
+                                    }),
+                            )
+                    })
+                    .when_some(last_error, |this, error| {
+                        this.child(
+                            h_flex()
+                                .min_w_0()
+                                .gap_1()
+                                .text_color(theme.danger)
+                                .child(IconName::CircleAlert)
+                                .child(div().truncate().child(error)),
+                        )
+                    }),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(SharedString::from(format!("远端 · {remote_path}"))),
-            )
-            .when_some(last_error, |this, error| {
-                this.child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap_1()
-                        .text_color(theme.danger)
-                        .child(error),
-                )
-            })
-            .when(!upload_sources.is_empty(), |this| {
-                let upload_links = upload_sources.len();
-                let tooltip = format!(
-                    "上传连接：\n{}\n\n当前总并发上限：{upload_concurrency} 路",
-                    upload_sources.join("\n")
-                );
-                this.child(
-                    div()
-                        .id("upload-pool-status")
-                        .flex_shrink_0()
-                        .text_color(if upload_links > 1 {
-                            theme.success
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .child(SharedString::from(format!(
-                            "上传 {upload_links} 链路 · {upload_concurrency} 路"
-                        )))
-                        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)),
-                )
-            })
-            .child(
-                div()
+                h_flex()
                     .flex_shrink_0()
-                    .child(SharedString::from(if active > 0 {
-                        format!("{active} 个传输进行中")
+                    .gap_2p5()
+                    .child(match &self.lan_server {
+                        Ok(info) => Button::new("lan-sftp-status")
+                            .link()
+                            .xsmall()
+                            .compact()
+                            .label(SharedString::from(format!("SFTP · {}", info.endpoint())))
+                            .tooltip("查看局域网 SFTP 登录信息")
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_lan_server_dialog(window, cx)
+                            }))
+                            .into_any_element(),
+                        Err(_) => Button::new("lan-sftp-status")
+                            .link()
+                            .xsmall()
+                            .compact()
+                            .label("SFTP · 启动失败")
+                            .tooltip("查看局域网 SFTP 错误")
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_lan_server_dialog(window, cx)
+                            }))
+                            .into_any_element(),
+                    })
+                    .child(div().w(px(1.)).h(px(12.)).bg(theme.border))
+                    .child(match &self.http_server {
+                        Ok(server) => Button::new("http-share-status")
+                            .link()
+                            .xsmall()
+                            .compact()
+                            .label(SharedString::from(format!("HTTP · {}", server.endpoint())))
+                            .tooltip("查看浏览器文件共享信息")
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_http_server_dialog(window, cx)
+                            }))
+                            .into_any_element(),
+                        Err(_) => Button::new("http-share-status")
+                            .link()
+                            .xsmall()
+                            .compact()
+                            .label("HTTP · 启动失败")
+                            .tooltip("查看浏览器文件共享错误")
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_http_server_dialog(window, cx)
+                            }))
+                            .into_any_element(),
+                    })
+                    .child(div().w(px(1.)).h(px(12.)).bg(theme.border))
+                    .child(if self.available_update.is_some() {
+                        Button::new("app-version")
+                            .link()
+                            .xsmall()
+                            .compact()
+                            .label(SharedString::from(format!("v{} · 可升级", self.version)))
+                            .tooltip("打开版本更新")
+                            .on_click(
+                                cx.listener(|app, _, window, cx| app.open_update_dialog(window, cx)),
+                            )
+                            .into_any_element()
                     } else {
-                        "空闲".to_string()
-                    })),
+                        div()
+                            .flex_shrink_0()
+                            .font_family(theme.mono_font_family.clone())
+                            .child(SharedString::from(format!("v{}", self.version)))
+                            .into_any_element()
+                    }),
             )
-            .child(match &self.lan_server {
-                Ok(info) => Button::new("lan-sftp-status")
-                    .link()
-                    .xsmall()
-                    .compact()
-                    .label(SharedString::from(format!("SFTP · {}", info.endpoint())))
-                    .tooltip("查看局域网 SFTP 登录信息")
-                    .on_click(
-                        cx.listener(|app, _, window, cx| app.open_lan_server_dialog(window, cx)),
-                    )
-                    .into_any_element(),
-                Err(_) => Button::new("lan-sftp-status")
-                    .link()
-                    .xsmall()
-                    .compact()
-                    .label("SFTP · 启动失败")
-                    .tooltip("查看局域网 SFTP 错误")
-                    .on_click(
-                        cx.listener(|app, _, window, cx| app.open_lan_server_dialog(window, cx)),
-                    )
-                    .into_any_element(),
-            })
-            .child(match &self.http_server {
-                Ok(server) => Button::new("http-share-status")
-                    .link()
-                    .xsmall()
-                    .compact()
-                    .label(SharedString::from(format!("HTTP · {}", server.endpoint())))
-                    .tooltip("查看浏览器文件共享信息")
-                    .on_click(
-                        cx.listener(|app, _, window, cx| app.open_http_server_dialog(window, cx)),
-                    )
-                    .into_any_element(),
-                Err(_) => Button::new("http-share-status")
-                    .link()
-                    .xsmall()
-                    .compact()
-                    .label("HTTP · 启动失败")
-                    .tooltip("查看浏览器文件共享错误")
-                    .on_click(
-                        cx.listener(|app, _, window, cx| app.open_http_server_dialog(window, cx)),
-                    )
-                    .into_any_element(),
-            })
-            .child(if self.available_update.is_some() {
-                Button::new("app-version")
-                    .link()
-                    .xsmall()
-                    .compact()
-                    .label(SharedString::from(format!("v{} · 可升级", self.version)))
-                    .tooltip("打开版本更新")
-                    .on_click(cx.listener(|app, _, window, cx| app.open_update_dialog(window, cx)))
-                    .into_any_element()
-            } else {
-                div()
-                    .flex_shrink_0()
-                    .child(SharedString::from(format!("v{}", self.version)))
-                    .into_any_element()
-            })
             .into_any_element()
     }
 }
@@ -3951,28 +4104,73 @@ impl Render for ScpApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let status = self.render_status_bar(cx);
+        let toolbar = self.toolbar.read(cx);
+        let session_state = toolbar.state();
+        let snapshot = toolbar.snapshot(cx);
 
-        let root = v_flex()
+        v_flex()
             .size_full()
             .bg(theme.background)
-            .text_color(theme.foreground);
-
-        #[cfg(target_os = "linux")]
-        let root = root.child(
-            gpui_kit::component::TitleBar::new().child(
-                h_flex()
-                    .h_full()
-                    .gap_2()
-                    .child(img(crate::ui::app_icon::image()).size(px(18.)))
-                    .child(
-                        div()
-                            .text_sm()
-                            .child(SharedString::from(self.window_title(cx))),
-                    ),
-            ),
-        );
-
-        root.child(self.toolbar.clone())
+            .text_color(theme.foreground)
+            .child(
+                gpui_kit::component::TitleBar::new().child(
+                    h_flex()
+                        .h_full()
+                        .w_full()
+                        .justify_between()
+                        .pr_3()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    img(crate::ui::app_icon::image())
+                                        .size(px(18.))
+                                        .rounded(px(4.)),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Blip"),
+                                )
+                                .when(session_state == SessionState::Connected, |this| {
+                                    this.child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(theme.success.opacity(0.14))
+                                            .text_xs()
+                                            .text_color(theme.success)
+                                            .child(
+                                                div().size(px(6.)).rounded_full().bg(theme.success),
+                                            )
+                                            .child(SharedString::from(format!(
+                                                "{} · {}@{}",
+                                                snapshot.protocol.label(),
+                                                snapshot.username,
+                                                snapshot.host
+                                            ))),
+                                    )
+                                })
+                                .when(session_state == SessionState::Connecting, |this| {
+                                    this.child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(theme.warning.opacity(0.14))
+                                            .text_xs()
+                                            .text_color(theme.warning)
+                                            .child("正在连接…"),
+                                    )
+                                }),
+                        ),
+                ),
+            )
+            .child(self.toolbar.clone())
             .child(div().flex_1().min_h_0().child(self.workspace.clone()))
             .child(status)
     }

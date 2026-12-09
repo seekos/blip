@@ -11,8 +11,9 @@
 //! 弹窗是**强制选择**的：没有右上角叉、点遮罩不关、Esc 也不关。因为任务正挂在
 //! worker 的等待表里，随便关掉会让它永远悬在那儿（用户还能在队列里点取消兜底）。
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex, v_flex,
@@ -92,6 +93,7 @@ impl Render for UploadConflictPrompt {
                 .child(
                     div()
                         .truncate()
+                        .font_family(theme.mono_font_family.clone())
                         .text_color(if highlight {
                             theme.warning
                         } else {
@@ -106,25 +108,54 @@ impl Render for UploadConflictPrompt {
             .w_full()
             .gap_3()
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_sm().child(SharedString::from(headline)))
+                h_flex()
+                    .items_start()
+                    .gap_2p5()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(SharedString::from(remote_path)),
+                            .size(px(32.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .bg(theme.warning.opacity(0.14))
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .small()
+                                    .text_color(theme.warning),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(SharedString::from(headline)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .child(SharedString::from(remote_path)),
+                            ),
                     ),
             )
             .child(
                 v_flex()
                     .w_full()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
+                    .gap_1p5()
+                    .p_3()
+                    .rounded_lg()
                     .border_1()
                     .border_color(theme.border)
-                    .bg(theme.muted.opacity(0.3))
+                    .bg(theme.secondary.opacity(0.45))
                     .child(fact("本地文件", format_size(local_size), false))
                     .child(fact(
                         "远端现有",
@@ -170,6 +201,23 @@ impl Render for UploadConflictPrompt {
             .child(
                 h_flex()
                     .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(theme.secondary.opacity(0.45))
+                    .child(
+                        Checkbox::new("conflict-apply-all")
+                            .label(SharedString::from("对后续冲突执行相同操作"))
+                            .checked(self.apply_to_all)
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.apply_to_all = *checked;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
                     .justify_end()
                     .gap_2()
                     .child(
@@ -201,15 +249,6 @@ impl Render for UploadConflictPrompt {
                                 this.resolve(UploadDecision::Resume, window, cx)
                             })),
                     ),
-            )
-            .child(
-                Checkbox::new("conflict-apply-all")
-                    .label(SharedString::from("对后续冲突执行相同操作"))
-                    .checked(self.apply_to_all)
-                    .on_click(cx.listener(|this, checked, _, cx| {
-                        this.apply_to_all = *checked;
-                        cx.notify();
-                    })),
             )
     }
 }

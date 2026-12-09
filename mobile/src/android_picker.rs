@@ -1,6 +1,6 @@
 //! Android Storage Access Framework adapter for importing a selected tree.
 
-use jni::objects::{JObject, JValue};
+use jni::objects::JValue;
 
 pub fn pick_directory() -> Result<Option<String>, String> {
     pick_directory_with_mode(false)
@@ -40,7 +40,7 @@ fn pick_directory_with_mode(shared: bool) -> Result<Option<String>, String> {
         if result.is_null() {
             return Ok(None);
         }
-        let path = gpui_mobile::android::jni::get_string(env, &JObject::from(result));
+        let path = gpui_mobile::android::jni::get_string(env, &result);
         Ok(Some(path))
     })
 }

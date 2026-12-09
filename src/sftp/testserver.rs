@@ -759,6 +759,12 @@ impl russh_sftp::server::Handler for TestSftp {
         let mut disk = vfs().lock().await;
 
         if pflags.contains(OpenFlags::WRITE) {
+            if pflags.contains(OpenFlags::CREATE)
+                && pflags.contains(OpenFlags::EXCLUDE)
+                && (disk.contains_key(&filename) || is_dir_path(&disk, &filename))
+            {
+                return Err(StatusCode::Failure);
+            }
             // 父目录必须存在：整目录上传漏建某一层时，这里会立刻报错，
             // 而不是悄悄在虚拟磁盘里造出一条「父目录不存在」的路径。
             if !is_dir_path(&disk, &crate::sftp::session::remote_parent(&filename)) {
@@ -1692,6 +1698,45 @@ mod tests {
         assert!(!vfs_exists(FILE).await);
         assert!(!vfs_exists(NESTED).await);
         assert!(!vfs_exists(DIR).await);
+    }
+
+    #[tokio::test]
+    async fn worker_creates_new_file_without_overwriting_existing_one() {
+        const NEW_FILE: &str = "/home/tester/created.txt";
+        const EXISTING: &str = "/home/tester/existing.txt";
+
+        let _guard = vfs_lock().lock_owned().await;
+        vfs_reset().await;
+        vfs_write(EXISTING, b"keep-me").await;
+
+        let addr = spawn().await;
+        let worker = SftpWorker::spawn();
+        connect_worker(&worker, config_for(addr, PASSWORD)).await;
+
+        worker.send(SftpCommand::CreateFile {
+            path: NEW_FILE.to_string(),
+        });
+        match next_event(&worker).await {
+            SftpEvent::Notice(message) => assert_eq!(message, format!("已创建文件 {NEW_FILE}")),
+            other => panic!("期望创建文件成功通知，实际 {other:?}"),
+        }
+        assert_eq!(vfs_read(NEW_FILE).await.as_deref(), Some(&[][..]));
+
+        worker.send(SftpCommand::CreateFile {
+            path: EXISTING.to_string(),
+        });
+        match next_event(&worker).await {
+            SftpEvent::Error { context, message } => {
+                assert_eq!(context, ErrorContext::CreateFile);
+                assert!(message.contains("已经存在"), "实际错误：{message}");
+            }
+            other => panic!("期望重名创建失败，实际 {other:?}"),
+        }
+        assert_eq!(
+            vfs_read(EXISTING).await.as_deref(),
+            Some(&b"keep-me"[..]),
+            "新建文件失败时不能破坏已存在的同名文件"
+        );
     }
 
     /// 连不上时必须收到带 `Connect` 上下文的 Error，而不是线程静默死掉。

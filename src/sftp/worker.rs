@@ -1110,6 +1110,41 @@ async fn run_loop(commands: flume::Receiver<SftpCommand>, events: flume::Sender<
                 });
             }
 
+            SftpCommand::CreateFile { path } => {
+                let Some(active) = session.as_ref() else {
+                    let _ = events.send(SftpEvent::error(
+                        ErrorContext::CreateFile,
+                        "尚未连接到服务器",
+                    ));
+                    continue;
+                };
+
+                let sftp = active.sftp.clone();
+                let events = events.clone();
+                let locks = path_locks.clone();
+                let path_key = remote_key(&path);
+                let operation_cancel = connection_cancel.clone();
+                tokio::spawn(async move {
+                    let _path_guard = locks.acquire([path_key]).await;
+                    if operation_cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let result = guard("创建文件", session::create_file(&sftp, &path)).await;
+                    if operation_cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match result {
+                        Ok(()) => {
+                            let _ = events.send(SftpEvent::Notice(format!("已创建文件 {path}")));
+                        }
+                        Err(message) => {
+                            let _ =
+                                events.send(SftpEvent::error(ErrorContext::CreateFile, message));
+                        }
+                    }
+                });
+            }
+
             SftpCommand::Mkdir { path } => {
                 let Some(active) = session.as_ref() else {
                     let _ = events.send(SftpEvent::error(ErrorContext::Mkdir, "尚未连接到服务器"));

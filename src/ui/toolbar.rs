@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use block2::RcBlock;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
@@ -49,6 +49,7 @@ pub enum ToolbarEvent {
         private_key: PathBuf,
     },
     ProfilesChanged(Vec<SavedProfile>),
+    OpenFavorites,
     OpenSettings,
 }
 
@@ -377,7 +378,7 @@ impl Toolbar {
         self.start_connect(cx);
     }
 
-    fn select_discovered_device(
+    pub(crate) fn select_discovered_device(
         &mut self,
         device: &DiscoveredDevice,
         window: &mut Window,
@@ -660,9 +661,12 @@ impl Toolbar {
         let form_locked = connected || connecting;
         let use_key = self.use_key;
         let protocol = self.protocol;
+        let profiles = self.profiles_for_display();
+        let profiles_count = profiles.len();
         let discovered_devices = self.discovered_devices.clone();
         let discovered_count = discovered_devices.len();
         let toolbar = cx.entity().downgrade();
+        let favorites_toolbar = toolbar.clone();
         let devices_toolbar = toolbar.clone();
 
         let password_or_key = if use_key {
@@ -697,7 +701,7 @@ impl Toolbar {
                         .label(key_label)
                         .accessibility_label(select_label)
                         .tooltip(key_tooltip)
-                        .disabled(connected || connecting)
+                        .disabled(form_locked)
                         .loading(choosing_key)
                         .on_click(move |_, _, cx| {
                             let _ = select_toolbar.update(cx, |toolbar, cx| {
@@ -712,7 +716,7 @@ impl Toolbar {
                             .icon(IconName::X)
                             .accessibility_label("清除私钥文件，改为自动查找")
                             .tooltip("清除选择并自动查找默认密钥")
-                            .disabled(connected || connecting || choosing_key)
+                            .disabled(form_locked || choosing_key)
                             .on_click(move |_, _, cx| {
                                 let _ = clear_toolbar.update(cx, |toolbar, cx| {
                                     toolbar.key_path = None;
@@ -730,6 +734,214 @@ impl Toolbar {
                 .w_full()
                 .into_any_element()
         };
+
+        let center_content = if connected {
+            let host = self.host.read(cx).value().trim().to_string();
+            let port = self.port.read(cx).value().trim().to_string();
+            let username = self.username.read(cx).value().trim().to_string();
+            let endpoint = if port.is_empty() {
+                format!("{username}@{host}")
+            } else {
+                format!("{username}@{host}:{port}")
+            };
+
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .child(div().size(px(8.)).rounded_full().bg(theme.success))
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(theme.primary.opacity(0.14))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.primary)
+                                .child(protocol.label()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(theme.mono_font_family.clone())
+                                .child(SharedString::from(endpoint)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(theme.secondary)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(if use_key { "私钥认证" } else { "密码认证" }),
+                        ),
+                )
+                .when(protocol == RemoteProtocol::Sftp && !use_key, |this| {
+                    this.child(
+                        Button::new("deploy-public-key")
+                            .outline()
+                            .small()
+                            .icon(IconName::KeyRound)
+                            .label("部署公钥")
+                            .tooltip("一键部署公钥到服务器，下次免密登录")
+                            .disabled(self.choosing_key || self.deploying_key)
+                            .loading(self.choosing_key || self.deploying_key)
+                            .on_click(cx.listener(|toolbar, _, _, cx| {
+                                toolbar.pick_key(KeyPickerPurpose::Public, cx);
+                            })),
+                    )
+                })
+                .into_any_element()
+        } else {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1p5()
+                .child(
+                    Button::new("toggle-protocol")
+                        .outline()
+                        .small()
+                        .w(px(64.))
+                        .label(protocol.label())
+                        .accessibility_label("切换 SFTP/FTP 协议")
+                        .tooltip(match protocol {
+                            RemoteProtocol::Sftp => "当前使用 SFTP，点击切换到 FTP",
+                            RemoteProtocol::Ftp => "当前使用普通 FTP，点击切换到 SFTP",
+                        })
+                        .disabled(form_locked)
+                        .on_click(cx.listener(|toolbar, _, window, cx| {
+                            let old_default = toolbar.protocol.default_port().to_string();
+                            toolbar.protocol = match toolbar.protocol {
+                                RemoteProtocol::Sftp => RemoteProtocol::Ftp,
+                                RemoteProtocol::Ftp => RemoteProtocol::Sftp,
+                            };
+                            toolbar.use_key = false;
+                            if toolbar.port.read(cx).value().trim() == old_default {
+                                let port = toolbar.protocol.default_port().to_string();
+                                toolbar
+                                    .port
+                                    .update(cx, |state, cx| state.set_value(port, window, cx));
+                            }
+                            toolbar.error = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div().flex_1().min_w(px(140.)).child(
+                        Input::new(&self.host)
+                            .id("toolbar-host")
+                            .disabled(form_locked)
+                            .w_full(),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(":"),
+                )
+                .child(
+                    div().w(px(68.)).child(
+                        Input::new(&self.port)
+                            .id("toolbar-port")
+                            .disabled(form_locked)
+                            .w_full(),
+                    ),
+                )
+                .child(
+                    div().w(px(130.)).child(
+                        Input::new(&self.username)
+                            .id("toolbar-user")
+                            .disabled(form_locked)
+                            .w_full(),
+                    ),
+                )
+                .child(div().flex_1().min_w(px(140.)).child(password_or_key))
+                // 私钥模式才出现的口令框：加密私钥没有它根本连不上。
+                .when(use_key, |this| {
+                    this.child(
+                        div().w(px(110.)).flex_shrink_0().child(
+                            Input::new(&self.key_passphrase)
+                                .id("toolbar-passphrase")
+                                .disabled(form_locked)
+                                .w_full(),
+                        ),
+                    )
+                })
+                .child(
+                    Button::new("toggle-auth-mode")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::KeyRound)
+                        .selected(use_key)
+                        .accessibility_label(if use_key {
+                            "切换为密码认证"
+                        } else {
+                            "切换为私钥认证"
+                        })
+                        .tooltip(if use_key {
+                            "当前：私钥认证，点击切换为密码"
+                        } else {
+                            "当前：密码认证，点击切换为私钥"
+                        })
+                        .disabled(
+                            form_locked
+                                || protocol == RemoteProtocol::Ftp
+                                || self.choosing_key
+                                || self.deploying_key,
+                        )
+                        .loading(self.choosing_key || self.deploying_key)
+                        .on_click(cx.listener(|toolbar, _, _, cx| {
+                            toolbar.use_key = !toolbar.use_key;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("toggle-remember")
+                        .ghost()
+                        .xsmall()
+                        .icon(if self.remember {
+                            IconName::Lock
+                        } else {
+                            IconName::LockOpen
+                        })
+                        .selected(self.remember && !use_key)
+                        .accessibility_label(if self.remember {
+                            "关闭密码记忆"
+                        } else {
+                            "记住密码"
+                        })
+                        .tooltip(match (use_key, self.remember) {
+                            (true, _) => "私钥口令可在收藏中保存到加密配置",
+                            (false, true) => PASSWORD_STORE_TOOLTIP,
+                            (false, false) => "不保存密码",
+                        })
+                        .disabled(form_locked || use_key)
+                        .on_click(cx.listener(|toolbar, _, _, cx| {
+                            toolbar.remember = !toolbar.remember;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+        };
+
         h_flex()
             .w_full()
             .gap_2()
@@ -737,23 +949,64 @@ impl Toolbar {
             .py_2()
             .border_b_1()
             .border_color(theme.border)
-            .bg(theme.background)
+            .bg(theme.title_bar)
             .child(
-                h_flex()
-                    .gap_1p5()
-                    .flex_shrink_0()
-                    .child(IconName::Terminal)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Blip"),
-                    ),
+                Button::new("favorites-dropdown")
+                    .outline()
+                    .small()
+                    .icon(IconName::Bookmark)
+                    .label(if profiles_count > 0 {
+                        SharedString::from(format!("收藏 ({profiles_count})"))
+                    } else {
+                        SharedString::from("收藏")
+                    })
+                    .tooltip("快速连接到已收藏的服务器")
+                    .dropdown_menu(move |menu, _window, _cx| {
+                        let manage_toolbar = favorites_toolbar.clone();
+                        let menu = menu.min_w(px(280.)).max_h(px(360.)).scrollable(true);
+                        let menu = if profiles.is_empty() {
+                            menu.item(
+                                PopupMenuItem::new("暂无收藏，连接后将自动保存").disabled(true),
+                            )
+                        } else {
+                            profiles.iter().fold(menu, |menu, profile| {
+                                let profile = profile.clone();
+                                let connect_toolbar = favorites_toolbar.clone();
+                                let icon = if profile.pinned {
+                                    IconName::Star
+                                } else if matches!(profile.auth, SavedAuth::Key { .. }) {
+                                    IconName::KeyRound
+                                } else {
+                                    IconName::Lock
+                                };
+                                menu.item(
+                                    PopupMenuItem::new(profile.title())
+                                        .icon(icon)
+                                        .disabled(form_locked)
+                                        .on_click(move |_, window, cx| {
+                                            let profile = profile.clone();
+                                            let _ = connect_toolbar.update(cx, |toolbar, cx| {
+                                                toolbar.connect_profile(&profile, window, cx)
+                                            });
+                                        }),
+                                )
+                            })
+                        };
+                        menu.separator().item(
+                            PopupMenuItem::new("管理收藏…")
+                                .icon(IconName::Settings)
+                                .on_click(move |_, _, cx| {
+                                    let _ = manage_toolbar.update(cx, |_, cx| {
+                                        cx.emit(ToolbarEvent::OpenFavorites)
+                                    });
+                                }),
+                        )
+                    }),
             )
             .child(
                 Button::new("discovered-devices")
-                    .ghost()
-                    .xsmall()
+                    .outline()
+                    .small()
                     .icon(IconName::Radar)
                     .when(discovered_count > 0, |this| {
                         this.label(SharedString::from(discovered_count.to_string()))
@@ -795,144 +1048,11 @@ impl Toolbar {
                         )
                     }),
             )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_2()
-                    .child(
-                        Button::new("toggle-protocol")
-                            .outline()
-                            .small()
-                            .w(px(70.))
-                            .label(protocol.label())
-                            .accessibility_label("切换 SFTP/FTP 协议")
-                            .tooltip(match protocol {
-                                RemoteProtocol::Sftp => "当前使用 SFTP，点击切换到 FTP",
-                                RemoteProtocol::Ftp => "当前使用普通 FTP，点击切换到 SFTP",
-                            })
-                            .disabled(form_locked)
-                            .on_click(cx.listener(|toolbar, _, window, cx| {
-                                let old_default = toolbar.protocol.default_port().to_string();
-                                toolbar.protocol = match toolbar.protocol {
-                                    RemoteProtocol::Sftp => RemoteProtocol::Ftp,
-                                    RemoteProtocol::Ftp => RemoteProtocol::Sftp,
-                                };
-                                toolbar.use_key = false;
-                                if toolbar.port.read(cx).value().trim() == old_default {
-                                    let port = toolbar.protocol.default_port().to_string();
-                                    toolbar
-                                        .port
-                                        .update(cx, |state, cx| state.set_value(port, window, cx));
-                                }
-                                toolbar.error = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div().flex_1().min_w(px(140.)).child(
-                            Input::new(&self.host)
-                                .id("toolbar-host")
-                                .disabled(form_locked)
-                                .w_full(),
-                        ),
-                    )
-                    .child(
-                        div().w(px(72.)).child(
-                            Input::new(&self.port)
-                                .id("toolbar-port")
-                                .disabled(form_locked)
-                                .w_full(),
-                        ),
-                    )
-                    .child(
-                        div().w(px(150.)).child(
-                            Input::new(&self.username)
-                                .id("toolbar-user")
-                                .disabled(form_locked)
-                                .w_full(),
-                        ),
-                    )
-                    .child(div().flex_1().min_w(px(150.)).child(password_or_key))
-                    // 私钥模式才出现的口令框：加密私钥没有它根本连不上。
-                    .when(use_key, |this| {
-                        this.child(
-                            div().w(px(120.)).flex_shrink_0().child(
-                                Input::new(&self.key_passphrase)
-                                    .id("toolbar-passphrase")
-                                    .disabled(form_locked)
-                                    .w_full(),
-                            ),
-                        )
-                    })
-                    .child(
-                        Button::new("toggle-auth-mode")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::KeyRound)
-                            .accessibility_label(if connected && !use_key {
-                                "部署公钥并切换为密钥认证"
-                            } else if use_key {
-                                "切换为密码认证"
-                            } else {
-                                "切换为私钥认证"
-                            })
-                            .tooltip(if connected && !use_key {
-                                "一键部署公钥，下次使用密钥登录"
-                            } else if use_key {
-                                "当前：私钥认证，点击切换为密码"
-                            } else {
-                                "当前：密码认证，点击切换为私钥"
-                            })
-                            .disabled(
-                                connecting
-                                    || protocol == RemoteProtocol::Ftp
-                                    || (connected && use_key)
-                                    || self.choosing_key
-                                    || self.deploying_key,
-                            )
-                            .loading(self.choosing_key || self.deploying_key)
-                            .on_click(cx.listener(|toolbar, _, _, cx| {
-                                if toolbar.state == SessionState::Connected {
-                                    if !toolbar.use_key {
-                                        toolbar.pick_key(KeyPickerPurpose::Public, cx);
-                                    }
-                                } else {
-                                    toolbar.use_key = !toolbar.use_key;
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("toggle-remember")
-                            .ghost()
-                            .xsmall()
-                            .icon(if self.remember {
-                                IconName::Lock
-                            } else {
-                                IconName::LockOpen
-                            })
-                            .accessibility_label(if self.remember {
-                                "关闭密码记忆"
-                            } else {
-                                "记住密码"
-                            })
-                            .tooltip(match (use_key, self.remember) {
-                                (true, _) => "私钥口令可在收藏中保存到加密配置",
-                                (false, true) => PASSWORD_STORE_TOOLTIP,
-                                (false, false) => "不保存密码",
-                            })
-                            .disabled(form_locked || use_key)
-                            .on_click(cx.listener(|toolbar, _, _, cx| {
-                                toolbar.remember = !toolbar.remember;
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .child(center_content)
             .child(
                 Button::new("settings")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Settings)
                     .accessibility_label("设置")
                     .tooltip("设置")
@@ -943,7 +1063,7 @@ impl Toolbar {
                     .when(connected, |this| this.outline())
                     .when(!connected, |this| this.primary())
                     .small()
-                    .w(px(92.))
+                    .w(px(88.))
                     .label(match self.state {
                         SessionState::Connected => "断开",
                         SessionState::Connecting => "连接中",
@@ -964,8 +1084,6 @@ impl Toolbar {
                         SessionState::Disconnected => toolbar.start_connect(cx),
                     })),
             )
-            // 连接状态（`user@host`）不在这里：它已经挪到窗口标题栏，
-            // 见 `ScpApp::sync_window_title`。
             .into_any_element()
     }
 }

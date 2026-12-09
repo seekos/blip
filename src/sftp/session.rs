@@ -17,8 +17,9 @@ use russh::client::{self, Handle};
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, decode_secret_key};
 use russh_sftp::{
     client::{Config as SftpConfig, SftpSession, error::Error as SftpClientError},
-    protocol::StatusCode,
+    protocol::{OpenFlags, StatusCode},
 };
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
@@ -1240,6 +1241,26 @@ pub async fn create_dir(sftp: &SftpSession, path: &str) -> Result<(), String> {
     sftp.create_dir(path)
         .await
         .map_err(|err| format!("创建目录 {path} 失败：{err}"))
+}
+
+/// 在远端新建一个空文件；若目标已存在则报错，绝不覆盖。
+pub async fn create_file(sftp: &SftpSession, path: &str) -> Result<(), String> {
+    match sftp.symlink_metadata(path).await {
+        Ok(_) => return Err(format!("创建文件 {path} 失败：目标名称已经存在")),
+        Err(SftpClientError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {}
+        Err(err) => return Err(format!("检查目标路径 {path} 失败：{err}")),
+    }
+
+    let mut file = sftp
+        .open_with_flags(
+            path,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+        )
+        .await
+        .map_err(|err| format!("创建文件 {path} 失败：{err}"))?;
+    file.shutdown()
+        .await
+        .map_err(|err| format!("关闭新建文件 {path} 失败：{err}"))
 }
 
 #[derive(Debug)]

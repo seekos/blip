@@ -305,6 +305,22 @@ pub(super) async fn run_session(
                     }
                 });
             }
+            SftpCommand::CreateFile { path } => {
+                let client = client.clone();
+                let events = events.clone();
+                tokio::spawn(async move {
+                    let mut ftp = client.lock().await;
+                    match create_file(&mut ftp, &path).await {
+                        Ok(()) => {
+                            let _ = events.send(SftpEvent::Notice(format!("已创建文件 {path}")));
+                        }
+                        Err(message) => {
+                            let _ =
+                                events.send(SftpEvent::error(ErrorContext::CreateFile, message));
+                        }
+                    }
+                });
+            }
             SftpCommand::Mkdir { path } => {
                 let client = client.clone();
                 let events = events.clone();
@@ -1266,6 +1282,20 @@ async fn read_text(ftp: &mut AsyncFtpStream, path: &str) -> Result<String, Strin
         return Err("文件超过 2 MiB，请下载后使用本地编辑器".to_string());
     }
     Ok(decode_text_for_editor(&bytes))
+}
+
+async fn create_file(ftp: &mut AsyncFtpStream, path: &str) -> Result<(), String> {
+    if remote_entry(ftp, path).await?.is_some() {
+        return Err(format!("创建文件 {path} 失败：目标名称已经存在"));
+    }
+    let stream = ftp
+        .put_with_stream(path)
+        .await
+        .map_err(|error| format!("创建文件 {path} 失败：{error}"))?;
+    stream
+        .finish()
+        .await
+        .map_err(|error| format!("完成创建文件 {path} 失败：{error}"))
 }
 
 async fn write_text(ftp: &mut AsyncFtpStream, path: &str, content: &str) -> Result<(), String> {

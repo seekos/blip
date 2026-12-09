@@ -6,6 +6,7 @@ mod android_picker;
 mod app;
 #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
 mod qr;
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
 mod remote_path;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]

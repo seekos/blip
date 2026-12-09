@@ -2,8 +2,8 @@ use std::{ops::Range, path::PathBuf, sync::Arc, time::Duration};
 
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, Image, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions, Render, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, Render,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     UniformListScrollHandle, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px, rgb,
     uniform_list,
 };
@@ -20,7 +20,7 @@ use gpui_kit::component::{
     switch::Switch,
     v_flex,
 };
-use gpui_mobile::components::material::{ListTile, MaterialTheme, NavigationBarBuilder, TopAppBar};
+use gpui_mobile::components::material::{ListTile, MaterialTheme};
 use gpui_mobile::{StatusBarContentStyle, SystemChromeStyle, set_system_chrome};
 
 use crate::discovery::{DiscoveredDevice, DiscoveryService};
@@ -44,6 +44,18 @@ const ICON_LINK: &[u8] = include_bytes!("../assets/icons/link.svg");
 const ICON_CHEVRON_RIGHT: &[u8] = include_bytes!("../assets/icons/chevron-right.svg");
 const ICON_ELLIPSIS_VERTICAL: &[u8] = include_bytes!("../assets/icons/ellipsis-vertical.svg");
 const ICON_CORNER_LEFT_UP: &[u8] = include_bytes!("../assets/icons/corner-left-up.svg");
+const ICON_ARROW_LEFT: &[u8] = include_bytes!("../assets/icons/arrow-left.svg");
+const ICON_REFRESH_CW: &[u8] = include_bytes!("../assets/icons/refresh-cw.svg");
+const ICON_PLUS: &[u8] = include_bytes!("../assets/icons/plus.svg");
+const ICON_PLUG: &[u8] = include_bytes!("../assets/icons/plug.svg");
+const ICON_ARROW_UP_DOWN: &[u8] = include_bytes!("../assets/icons/arrow-up-down.svg");
+const ICON_SETTINGS: &[u8] = include_bytes!("../assets/icons/settings.svg");
+const ICON_RADAR: &[u8] = include_bytes!("../assets/icons/radar.svg");
+const ICON_STAR: &[u8] = include_bytes!("../assets/icons/star.svg");
+const ICON_LOCK: &[u8] = include_bytes!("../assets/icons/lock.svg");
+const ICON_KEY_ROUND: &[u8] = include_bytes!("../assets/icons/key-round.svg");
+const ICON_UPLOAD: &[u8] = include_bytes!("../assets/icons/upload.svg");
+const ICON_DOWNLOAD: &[u8] = include_bytes!("../assets/icons/download.svg");
 const CONNECTED_NOTIFICATION_DURATION: Duration = Duration::from_secs(3);
 
 struct ConnectedNotification;
@@ -2391,10 +2403,10 @@ impl MobileApp {
                     .map(|index| {
                         let entry = app.entries[index].clone();
                         let is_dir = entry.is_dir();
-                        let leading_icon: &'static [u8] = match entry.kind {
-                            EntryKind::Directory => ICON_FOLDER,
-                            EntryKind::Symlink => ICON_LINK,
-                            EntryKind::File => ICON_FILE,
+                        let (leading_icon, leading_color) = match entry.kind {
+                            EntryKind::Directory => (ICON_FOLDER, cx.theme().primary),
+                            EntryKind::Symlink => (ICON_LINK, cx.theme().cyan),
+                            EntryKind::File => (ICON_FILE, cx.theme().muted_foreground),
                         };
                         let subtitle = match entry.kind {
                             EntryKind::Directory => "文件夹".to_string(),
@@ -2410,7 +2422,7 @@ impl MobileApp {
                                     Icon::default()
                                         .data(leading_icon)
                                         .small()
-                                        .text_color(cx.theme().muted_foreground),
+                                        .text_color(leading_color),
                                 ),
                             )
                             .title(entry.name.clone())
@@ -2527,9 +2539,9 @@ impl MobileApp {
                         let id = row.id;
                         let total = row.total;
                         let ratio = row.ratio();
-                        let direction = match row.direction {
-                            TransferDirection::Upload => "↑",
-                            TransferDirection::Download => "↓",
+                        let (direction_icon, direction_color) = match row.direction {
+                            TransferDirection::Upload => (ICON_UPLOAD, cx.theme().primary),
+                            TransferDirection::Download => (ICON_DOWNLOAD, cx.theme().success),
                         };
                         let detail = if row.total_files > 0 {
                             format!(
@@ -2557,14 +2569,39 @@ impl MobileApp {
                                     .justify_between()
                                     .gap_3()
                                     .child(
-                                        v_flex()
+                                        h_flex()
+                                            .flex_1()
                                             .min_w_0()
-                                            .child(format!("{direction} {}", row.name))
+                                            .gap_3()
                                             .child(
                                                 div()
-                                                    .text_sm()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(detail),
+                                                    .size(px(32.))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded_full()
+                                                    .bg(direction_color.opacity(0.14))
+                                                    .child(
+                                                        Icon::default()
+                                                            .data(direction_icon)
+                                                            .small()
+                                                            .text_color(direction_color),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div().truncate().child(row.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child(detail),
+                                                    ),
                                             ),
                                     )
                                     .child(if active {
@@ -2670,10 +2707,22 @@ impl MobileApp {
                 content = content.child(
                     ListTile::new(MaterialTheme::from_appearance(self.dark_mode))
                         .id(format!("discovered-device:{}", device.id))
-                        .leading_icon("◉")
+                        .leading(
+                            div().w_6().flex().items_center().justify_center().child(
+                                Icon::default()
+                                    .data(ICON_RADAR)
+                                    .small()
+                                    .text_color(cx.theme().success),
+                            ),
+                        )
                         .title(device.display_name())
                         .subtitle(device.display_label())
-                        .trailing_icon("›")
+                        .trailing(
+                            Icon::default()
+                                .data(ICON_CHEVRON_RIGHT)
+                                .small()
+                                .text_color(cx.theme().muted_foreground),
+                        )
                         .on_click(move |_, window, cx| {
                             if let Some(app_entity) = app.upgrade() {
                                 let (host, port, username) = {
@@ -2706,16 +2755,35 @@ impl MobileApp {
             for profile in self.profiles.clone() {
                 let app = app.clone();
                 let profile_id = profile.endpoint_label();
+                let (leading_icon, leading_color) = if profile.pinned {
+                    (ICON_STAR, cx.theme().warning)
+                } else if matches!(profile.auth, SavedAuth::Key { .. }) {
+                    (ICON_KEY_ROUND, cx.theme().primary)
+                } else {
+                    (ICON_LOCK, cx.theme().muted_foreground)
+                };
                 content = content.child(
                     ListTile::new(MaterialTheme::from_appearance(self.dark_mode))
                         .id(format!("saved-profile:{profile_id}"))
-                        .leading_icon(if profile.pinned { "★" } else { "🔐" })
+                        .leading(
+                            div().w_6().flex().items_center().justify_center().child(
+                                Icon::default()
+                                    .data(leading_icon)
+                                    .small()
+                                    .text_color(leading_color),
+                            ),
+                        )
                         .title(profile.title())
                         .subtitle(match profile.auth {
                             SavedAuth::Password => "密码认证",
                             SavedAuth::Key { .. } => "私钥认证",
                         })
-                        .trailing_icon("⋯")
+                        .trailing(
+                            Icon::default()
+                                .data(ICON_ELLIPSIS_VERTICAL)
+                                .small()
+                                .text_color(cx.theme().muted_foreground),
+                        )
                         .on_click(move |_, window, cx| {
                             Self::open_profile_actions(app.clone(), profile.clone(), window, cx)
                         }),
@@ -2765,7 +2833,22 @@ impl MobileApp {
                         h_flex()
                             .items_start()
                             .gap_3()
-                            .child(div().text_xl().child("📡"))
+                            .child(
+                                div()
+                                    .size(px(36.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_lg()
+                                    .bg(cx.theme().primary.opacity(0.14))
+                                    .child(
+                                        Icon::default()
+                                            .data(ICON_RADAR)
+                                            .small()
+                                            .text_color(cx.theme().primary),
+                                    ),
+                            )
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -2956,7 +3039,7 @@ impl MobileApp {
     }
 
     fn render_top_bar(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let theme = MaterialTheme::from_appearance(self.dark_mode);
+        let material = MaterialTheme::from_appearance(self.dark_mode);
         let title = match self.screen {
             Screen::Files if self.connection == ConnectionState::Connected => {
                 self.remote_path.clone()
@@ -2966,67 +3049,195 @@ impl MobileApp {
             Screen::Connections => "连接".to_string(),
             Screen::Settings => "设置".to_string(),
         };
-        let mut bar = TopAppBar::small(title, theme);
-        if self.screen == Screen::Files
+        let can_go_up = self.screen == Screen::Files
             && self.connection == ConnectionState::Connected
-            && remote_path::parent(&self.remote_path).is_some()
-        {
-            bar = bar.leading_icon("←", cx.listener(|app, _, _, cx| app.go_up(cx)));
-        }
-        if self.screen == Screen::Files && self.connection == ConnectionState::Connected {
-            let app = cx.entity().downgrade();
-            bar = bar
-                .trailing_icon(
-                    "刷新",
-                    cx.listener(|app, _, _, cx| app.refresh_directory(cx)),
+            && remote_path::parent(&self.remote_path).is_some();
+        let show_file_actions =
+            self.screen == Screen::Files && self.connection == ConnectionState::Connected;
+        let app = cx.entity().downgrade();
+
+        h_flex()
+            .w_full()
+            .h(px(56.))
+            .flex_shrink_0()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .bg(rgb(material.surface))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .when(can_go_up, |this| {
+                        this.child(
+                            div()
+                                .id("mobile-go-up")
+                                .size(px(40.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| app.go_up(cx)),
+                                )
+                                .child(
+                                    Icon::default()
+                                        .data(ICON_ARROW_LEFT)
+                                        .small()
+                                        .text_color(rgb(material.on_surface)),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_base()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(material.on_surface))
+                            .child(title),
+                    ),
+            )
+            .when(show_file_actions, |this| {
+                this.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id("mobile-refresh")
+                                .size(px(40.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| app.refresh_directory(cx)),
+                                )
+                                .child(
+                                    Icon::default()
+                                        .data(ICON_REFRESH_CW)
+                                        .small()
+                                        .text_color(rgb(material.on_surface)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("mobile-file-actions")
+                                .size(px(40.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    Self::open_file_actions(app.clone(), window, cx)
+                                })
+                                .child(
+                                    Icon::default()
+                                        .data(ICON_PLUS)
+                                        .small()
+                                        .text_color(rgb(material.on_surface)),
+                                ),
+                        ),
                 )
-                .trailing_icon("＋", move |_, window, cx| {
-                    Self::open_file_actions(app.clone(), window, cx)
-                });
-        }
-        bar.into_any_element()
+            })
+            .into_any_element()
     }
 
     fn render_navigation(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let material = MaterialTheme::from_appearance(self.dark_mode);
         let current = self.screen;
-        NavigationBarBuilder::new(self.dark_mode)
-            .item(
-                "◉",
+        let primary = cx.theme().primary;
+        let muted = cx.theme().muted_foreground;
+
+        let nav_item = |id: &'static str,
+                        icon: &'static [u8],
+                        label: &'static str,
+                        active: bool,
+                        on_tap: Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App)>| {
+            let fg = if active { primary } else { muted };
+            v_flex()
+                .id(id)
+                .flex_1()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, on_tap)
+                .child(
+                    div()
+                        .px_4()
+                        .py_1()
+                        .rounded_full()
+                        .when(active, |this| this.bg(primary.opacity(0.16)))
+                        .child(Icon::default().data(icon).small().text_color(fg)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .when(active, |this| this.font_weight(gpui::FontWeight::MEDIUM))
+                        .text_color(fg)
+                        .child(label),
+                )
+        };
+
+        h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .py_2()
+            .bg(rgb(material.surface_container))
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(nav_item(
+                "nav-connections",
+                ICON_PLUG,
                 "连接",
                 current == Screen::Connections,
-                cx.listener(|app, _, _, cx| {
+                Box::new(cx.listener(|app, _, _, cx| {
                     app.screen = Screen::Connections;
                     cx.notify();
-                }),
-            )
-            .item(
-                "📁",
+                })),
+            ))
+            .child(nav_item(
+                "nav-files",
+                ICON_FOLDER,
                 "文件",
                 current == Screen::Files,
-                cx.listener(|app, _, _, cx| {
+                Box::new(cx.listener(|app, _, _, cx| {
                     app.screen = Screen::Files;
                     cx.notify();
-                }),
-            )
-            .item(
-                "⇅",
+                })),
+            ))
+            .child(nav_item(
+                "nav-transfers",
+                ICON_ARROW_UP_DOWN,
                 "传输",
                 current == Screen::Transfers,
-                cx.listener(|app, _, _, cx| {
+                Box::new(cx.listener(|app, _, _, cx| {
                     app.screen = Screen::Transfers;
                     cx.notify();
-                }),
-            )
-            .item(
-                "⚙",
+                })),
+            ))
+            .child(nav_item(
+                "nav-settings",
+                ICON_SETTINGS,
                 "设置",
                 current == Screen::Settings,
-                cx.listener(|app, _, _, cx| {
+                Box::new(cx.listener(|app, _, _, cx| {
                     app.screen = Screen::Settings;
                     cx.notify();
-                }),
-            )
-            .build()
+                })),
+            ))
             .into_any_element()
     }
 }

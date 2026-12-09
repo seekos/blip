@@ -11,17 +11,13 @@
 //! 打包成 `.app` 之后这段代码照样执行，只是图标本来就对，等于重复设置一次 ——
 //! 无害，也就不必区分两种启动方式。
 
-#[cfg(target_os = "linux")]
 use std::sync::{Arc, OnceLock};
 
-#[cfg(target_os = "linux")]
 use gpui_kit::{Image, ImageFormat};
 
-#[cfg(target_os = "linux")]
 const ICON_PNG: &[u8] = include_bytes!("../../docs/app-icon.png");
 
 /// 供自绘标题栏复用的内嵌图标。
-#[cfg(target_os = "linux")]
 pub fn image() -> Arc<Image> {
     static IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
     IMAGE

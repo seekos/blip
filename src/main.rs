@@ -17,6 +17,7 @@ mod sftp;
 mod ui;
 mod update;
 
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 fn main() {
@@ -46,21 +47,17 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(1200.), px(780.)),
+                size(px(1220.), px(800.)),
                 cx,
             ))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Blip".into()),
-                appears_transparent: false,
-                traffic_light_position: None,
-            }),
+            window_min_size: Some(size(px(880.), px(560.))),
             #[cfg(target_os = "linux")]
             window_decorations: Some(WindowDecorations::Client),
             #[cfg(target_os = "linux")]
             app_id: Some("com.amov.Blip".into()),
             #[cfg(target_os = "linux")]
             icon: ui::app_icon::linux_window_icon(),
-            ..Default::default()
+            ..TitleBar::window_options()
         };
 
         let main_window = match gpui_kit::open_window(options, cx, |window, cx| {

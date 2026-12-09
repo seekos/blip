@@ -129,6 +129,15 @@ pub enum RemoteOpenBehavior {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LanSftpPasswordMode {
     #[default]
     #[serde(alias = "random")]
@@ -139,6 +148,7 @@ pub enum LanSftpPasswordMode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub theme_preference: ThemePreference,
     pub remote_open_behavior: RemoteOpenBehavior,
     /// 自定义编辑器应用或可执行文件路径；系统默认和内置模式下忽略。
     pub editor_path: Option<PathBuf>,
@@ -164,6 +174,7 @@ impl Default for AppSettings {
 fn preferred_settings(notepad: Option<PathBuf>) -> AppSettings {
     match notepad {
         Some(editor_path) => AppSettings {
+            theme_preference: ThemePreference::System,
             remote_open_behavior: RemoteOpenBehavior::CustomEditor,
             editor_path: Some(editor_path),
             discovery_username: None,
@@ -174,6 +185,7 @@ fn preferred_settings(notepad: Option<PathBuf>) -> AppSettings {
             lan_http_port: DEFAULT_LAN_HTTP_PORT,
         },
         None => AppSettings {
+            theme_preference: ThemePreference::System,
             remote_open_behavior: RemoteOpenBehavior::SystemDefault,
             editor_path: None,
             discovery_username: None,
@@ -2032,6 +2044,7 @@ mod tests {
         );
 
         let settings = AppSettings {
+            theme_preference: ThemePreference::Dark,
             remote_open_behavior: RemoteOpenBehavior::CustomEditor,
             editor_path: Some(PathBuf::from("/Applications/Visual Studio Code.app")),
             discovery_username: Some("小明".to_string()),
