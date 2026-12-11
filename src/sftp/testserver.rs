@@ -1889,11 +1889,12 @@ mod tests {
         vfs_write(BIG_NAME, &data).await;
     }
 
-    /// 全量下载：内容逐字节一致，进度事件单调递增，终值等于总大小。
+    /// 全量下载：先报告传输完成，再上报校验进度，最后发布完整文件。
     #[tokio::test]
     async fn download_streams_file_and_reports_progress() {
         let ctx = connect_and_dir("dl").await;
         seed_big_file().await;
+        set_read_delay(Duration::from_millis(120));
 
         let local = ctx.dir.join("big.bin");
         let (tx, rx) = flume::unbounded::<SftpEvent>();
@@ -1914,6 +1915,7 @@ mod tests {
         let events: Vec<SftpEvent> = rx.drain().collect();
         let mut progress = 0u64;
         let mut saw_started = false;
+        let mut verification = Vec::new();
         for event in &events {
             match event {
                 SftpEvent::TransferStarted {
@@ -1933,18 +1935,87 @@ mod tests {
                     progress = *transferred;
                     assert_eq!(*total, BIG_LEN as u64);
                 }
+                SftpEvent::TransferVerificationProgress {
+                    id,
+                    progress: Some(check),
+                } => {
+                    assert_eq!(*id, 1);
+                    assert_eq!(progress, BIG_LEN as u64, "校验前应报告已传完的数据");
+                    assert_eq!(check.total, BIG_LEN as u64);
+                    verification.push(check.checked);
+                }
                 SftpEvent::TransferCompleted { outcome, .. } => {
                     assert_eq!(*outcome, TransferOutcome::Completed);
+                    assert_eq!(verification.first(), Some(&0));
+                    assert_eq!(verification.last(), Some(&(BIG_LEN as u64)));
                 }
                 _ => {}
             }
         }
         assert!(saw_started, "应先发 TransferStarted");
         assert_eq!(progress, BIG_LEN as u64, "终值必须等于文件大小");
+        assert!(verification.len() >= 3, "慢速校验应上报中间进度");
+        assert!(verification.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(matches!(
+            events.last(),
+            Some(SftpEvent::TransferCompleted { .. })
+        ));
 
         let expected = vfs_read(BIG_NAME).await.expect("虚拟文件");
         let actual = tokio::fs::read(&local).await.expect("读取下载结果");
         assert_same_bytes(&actual, &expected);
+    }
+
+    #[tokio::test]
+    async fn cancelling_download_during_verification_keeps_the_previous_target() {
+        let ctx = connect_and_dir("dl-cancel-verification").await;
+        seed_big_file().await;
+        set_read_delay(Duration::from_millis(120));
+
+        let local = ctx.dir.join("big.bin");
+        tokio::fs::write(&local, b"keep-local").await.unwrap();
+        let (tx, rx) = flume::unbounded();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(transfer::run_download(
+            ctx.active.sftp.clone(),
+            65,
+            BIG_NAME.to_string(),
+            local.clone(),
+            BIG_LEN as u64,
+            false,
+            cancel.clone(),
+            tx,
+        ));
+        loop {
+            match next_event_from(&rx).await {
+                SftpEvent::TransferVerificationProgress {
+                    progress: Some(check),
+                    ..
+                } if check.checked > 0 && check.checked < check.total => break,
+                SftpEvent::TransferCompleted { outcome, .. } => {
+                    panic!("校验中应上报进度，先收到结论：{outcome:?}");
+                }
+                _ => {}
+            }
+        }
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        task.await.unwrap();
+
+        assert!(matches!(
+            rx.drain().last(),
+            Some(SftpEvent::TransferCompleted {
+                outcome: TransferOutcome::Cancelled,
+                ..
+            })
+        ));
+        assert_eq!(tokio::fs::read(&local).await.unwrap(), b"keep-local");
+        assert_eq!(
+            tokio::fs::metadata(transfer::local_filepart_path(&local))
+                .await
+                .unwrap()
+                .len(),
+            BIG_LEN as u64
+        );
     }
 
     /// 等长、同秒的远端改写也必须被内容校验发现，不能发布撕裂文件。
@@ -3360,7 +3431,8 @@ mod tests {
                     assert_eq!(got, id);
                     outcome = o;
                 }
-                SftpEvent::TransferFileProgress { id: got, .. } => assert_eq!(got, id),
+                SftpEvent::TransferFileProgress { id: got, .. }
+                | SftpEvent::TransferVerificationProgress { id: got, .. } => assert_eq!(got, id),
                 other => panic!("整目录下载不该发这个事件：{other:?}"),
             }
         }
@@ -3666,6 +3738,8 @@ mod tests {
 
         let mut started_total = 0;
         let mut file_progress = (0, 0);
+        let mut verified_file = false;
+        let mut verification_active = false;
         loop {
             match next_event(&worker).await {
                 SftpEvent::TransferStarted { id, total, .. } => {
@@ -3673,6 +3747,15 @@ mod tests {
                     started_total = total;
                 }
                 SftpEvent::TransferProgress { id, .. } => assert_eq!(id, 41),
+                SftpEvent::TransferVerificationProgress { id, progress } => {
+                    assert_eq!(id, 41);
+                    verification_active = progress.is_some();
+                    if let Some(check) = progress {
+                        assert!(check.total <= expected_total);
+                        assert!(check.checked <= check.total);
+                        verified_file |= check.checked == check.total;
+                    }
+                }
                 SftpEvent::TransferFileProgress {
                     id,
                     completed,
@@ -3692,6 +3775,7 @@ mod tests {
 
         assert_eq!(started_total, expected_total);
         assert_eq!(file_progress, (files.len(), files.len()));
+        assert!(verified_file && !verification_active);
         assert!(local.join("sub/deep/c.bin").is_file(), "整棵树都该下到本地");
 
         let _ = std::fs::remove_dir_all(&dir);

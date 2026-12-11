@@ -444,6 +444,21 @@ impl fmt::Display for ErrorContext {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VerificationProgress {
+    pub checked: u64,
+    pub total: u64,
+}
+
+impl VerificationProgress {
+    pub fn percent(self) -> u64 {
+        if self.total == 0 {
+            return 0;
+        }
+        (u128::from(self.checked.min(self.total)) * 100 / u128::from(self.total)) as u64
+    }
+}
+
 /// Worker 发给 UI 的事件。
 #[derive(Debug)]
 pub enum SftpEvent {
@@ -483,6 +498,11 @@ pub enum SftpEvent {
         total: u64,
         /// worker 侧测出来的实时速率，字节/秒；`f64::NAN` 表示「暂时算不出来」。
         speed: f64,
+    },
+    /// 下载内容复校验的进度。`None` 表示当前没有文件正在校验。
+    TransferVerificationProgress {
+        id: TransferId,
+        progress: Option<VerificationProgress>,
     },
     /// 整目录任务已处理/已发现的文件数。上传扫描期间 `total` 会逐步增长。
     TransferFileProgress {

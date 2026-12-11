@@ -40,6 +40,7 @@ use super::remote_tree;
 use super::session::{self, TransferPool, join_remote};
 use super::types::{
     EntryKind, ExistingPolicy, SftpEvent, TransferId, TransferOutcome, UploadDecision,
+    VerificationProgress,
 };
 
 /// 一次搬运的块大小。64 KiB 是「进度条平滑」和「系统调用次数」之间的折中。
@@ -198,7 +199,8 @@ async fn write_remote_text_with_mode(
     }
     let expected_hash = format_digest(Sha256::digest(content.as_bytes()));
     let cancel = AtomicBool::new(false);
-    if hash_remote_file(sftp, &temp, &cancel).await? != expected_hash {
+    if hash_remote_file(sftp, &temp, content.len() as u64, &cancel, |_| {}).await? != expected_hash
+    {
         return Err(anyhow!(
             "保存校验失败：远端临时文件内容不一致，原文件未被替换"
         ));
@@ -615,20 +617,15 @@ async fn download_file(
 
         digest.update(&buffer[..read]);
         transferred += read as u64;
-        if throttle.ready() {
+        if transferred == plan.total || throttle.ready() {
             sink.progress(transferred, plan.total, speedometer.sample(transferred));
         }
     }
-
+    drop(source);
     target
         .flush()
         .await
         .map_err(|err| anyhow!("刷新本地文件失败：{err}"))?;
-    target
-        .sync_all()
-        .await
-        .map_err(|err| anyhow!("同步本地文件失败：{err}"))?;
-    drop(target);
 
     if transferred != plan.total {
         return Err(anyhow!(
@@ -637,31 +634,52 @@ async fn download_file(
         ));
     }
 
-    let current = read_remote_identity(sftp, remote, plan.total).await?;
-    if current != plan.identity {
-        return Err(anyhow!(
-            "远端文件在下载过程中发生变化，已保留半成品而未覆盖本地文件"
-        ));
+    if transferred == plan.offset {
+        sink.progress(transferred, plan.total, speedometer.current());
     }
 
-    // 元数据可能没有 mtime，或者同一秒内发生等长改写。再完整读取一次远端内容，
-    // 与本次落盘数据的 SHA-256 对比，避免把撕裂快照发布为本地目标文件。
-    let downloaded_hash = format_digest(digest.finalize());
-    let remote_hash = hash_remote_file(sftp, remote, cancel).await?;
-    if downloaded_hash != remote_hash {
-        return Err(anyhow!(
-            "远端文件在下载或校验期间发生变化，校验值不一致；已保留半成品"
-        ));
+    // 本地落盘与远端复校验可以同时进行。两者都成功后才能替换正式文件。
+    let sync_target = async {
+        target
+            .sync_all()
+            .await
+            .map_err(|err| anyhow!("同步本地文件失败：{err}"))
+    };
+    let verify_source = async {
+        let current = read_remote_identity(sftp, remote, plan.total).await?;
+        if current != plan.identity {
+            return Err(anyhow!(
+                "远端文件在下载过程中发生变化，已保留半成品而未覆盖本地文件"
+            ));
+        }
+
+        // 元数据可能没有 mtime，或者同一秒内发生等长改写。比较两次读取的内容，
+        // 避免把撕裂快照发布为本地目标文件。
+        let downloaded_hash = format_digest(digest.finalize());
+        let remote_hash = hash_remote_file(sftp, remote, plan.total, cancel, |checked| {
+            sink.verification(Some(VerificationProgress {
+                checked,
+                total: plan.total,
+            }));
+        })
+        .await?;
+        if downloaded_hash != remote_hash {
+            return Err(anyhow!(
+                "远端文件在下载或校验期间发生变化，校验值不一致；已保留半成品"
+            ));
+        }
+        Ok(())
+    };
+    let result = tokio::try_join!(sync_target, verify_source);
+    sink.verification(None);
+    result?;
+    drop(target);
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow!("已取消"));
     }
     replace_local(&plan.temp, local, true).await?;
     let _ = tokio::fs::remove_file(&plan.marker).await;
-
-    // 终值：即使最后一次节流没触发，进度条也要走到头。
-    sink.progress(
-        transferred,
-        plan.total.max(transferred),
-        speedometer.current(),
-    );
 
     Ok(())
 }
@@ -828,13 +846,22 @@ async fn hash_local_prefix(
     Ok(())
 }
 
-async fn hash_remote_file(sftp: &SftpSession, path: &str, cancel: &AtomicBool) -> Result<String> {
+async fn hash_remote_file(
+    sftp: &SftpSession,
+    path: &str,
+    total: u64,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u64),
+) -> Result<String> {
+    progress(0);
     let mut file = sftp
         .open(path)
         .await
         .map_err(|err| anyhow!("打开远端文件做完整性校验失败：{err}"))?;
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; CHUNK_SIZE];
+    let mut checked = 0;
+    let mut throttle = Throttle::new(PROGRESS_INTERVAL);
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(anyhow!("已取消"));
@@ -846,7 +873,20 @@ async fn hash_remote_file(sftp: &SftpSession, path: &str, cancel: &AtomicBool) -
         if read == 0 {
             break;
         }
+        checked += read as u64;
+        if checked > total {
+            return Err(anyhow!("远端文件在校验期间变长：{path}"));
+        }
         digest.update(&buffer[..read]);
+        if checked < total && throttle.ready() {
+            progress(checked);
+        }
+    }
+    if checked != total {
+        return Err(anyhow!("远端文件在校验期间变短：{path}"));
+    }
+    if checked != 0 {
+        progress(checked);
     }
     Ok(format_digest(digest.finalize()))
 }
@@ -1468,6 +1508,7 @@ pub trait UploadSink: Send {
     fn started(&mut self, total: u64, resumed_from: u64);
     /// 本文件已写入 `transferred` 字节（含续传偏移），`speed` 是字节/秒。
     fn progress(&mut self, transferred: u64, total: u64, speed: f64);
+    fn verification(&mut self, progress: Option<VerificationProgress>);
 }
 
 /// 单文件上传：一条 `TransferId` 对应一条队列行。
@@ -1502,6 +1543,13 @@ impl UploadSink for RowSink<'_> {
             speed,
         });
     }
+
+    fn verification(&mut self, progress: Option<VerificationProgress>) {
+        let _ = self.events.send(SftpEvent::TransferVerificationProgress {
+            id: self.id,
+            progress,
+        });
+    }
 }
 
 #[derive(Default)]
@@ -1511,6 +1559,7 @@ struct ConcurrentBatchProgress {
     completed_files: usize,
     total_files: usize,
     active_files: Vec<String>,
+    verification: VerificationProgress,
 }
 
 /// 并发目录传输的进度汇总器。每个文件持有自己的 `file_transferred`，只把增量加到整批。
@@ -1519,6 +1568,7 @@ struct ConcurrentBatchSink {
     events: flume::Sender<SftpEvent>,
     shared: Arc<Mutex<ConcurrentBatchProgress>>,
     file_transferred: u64,
+    file_verification: Option<VerificationProgress>,
 }
 
 impl ConcurrentBatchSink {
@@ -1532,6 +1582,7 @@ impl ConcurrentBatchSink {
             events: events.clone(),
             shared,
             file_transferred: 0,
+            file_verification: None,
         }
     }
 
@@ -1651,6 +1702,26 @@ impl UploadSink for ConcurrentBatchSink {
             transferred: aggregate,
             total,
             speed,
+        });
+    }
+
+    fn verification(&mut self, progress: Option<VerificationProgress>) {
+        let previous = std::mem::replace(&mut self.file_verification, progress);
+        if previous.is_none() && progress.is_none() {
+            return;
+        }
+        let mut shared = self
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = previous.unwrap_or_default();
+        let current = progress.unwrap_or_default();
+        shared.verification.checked =
+            shared.verification.checked - previous.checked + current.checked;
+        shared.verification.total = shared.verification.total - previous.total + current.total;
+        let _ = self.events.send(SftpEvent::TransferVerificationProgress {
+            id: self.id,
+            progress: (shared.verification.total > 0).then_some(shared.verification),
         });
     }
 }
@@ -2171,7 +2242,7 @@ async fn upload_stream(
             .map_err(|err| remote_write_error("写入远端临时文件", err))?;
 
         transferred += read as u64;
-        if throttle.ready() {
+        if transferred == plan.total || throttle.ready() {
             sink.progress(transferred, plan.total, speedometer.sample(transferred));
         }
     }

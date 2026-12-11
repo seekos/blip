@@ -13,7 +13,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::sftp::session::format_size;
-use crate::sftp::types::{TransferDirection, TransferId, TransferOutcome};
+use crate::sftp::types::{TransferDirection, TransferId, TransferOutcome, VerificationProgress};
 
 /// 人类可读的速率：`4.6 MB/s`。低于 1 B/s 时显示 `—`。
 fn format_speed(bytes_per_second: f64) -> String {
@@ -68,6 +68,7 @@ pub struct TransferItem {
     active_files: Vec<String>,
     completed_files: usize,
     total_files: usize,
+    verification: Option<VerificationProgress>,
 }
 
 impl TransferItem {
@@ -165,6 +166,7 @@ impl TransferQueue {
             active_files: Vec::new(),
             completed_files: 0,
             total_files: 0,
+            verification: None,
         });
         self.active += 1;
         self.update_idle_sleep_prevention(cx);
@@ -208,6 +210,18 @@ impl TransferQueue {
         if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
             item.completed_files = completed;
             item.total_files = total;
+            cx.notify();
+        }
+    }
+
+    pub fn verification_progress(
+        &mut self,
+        id: TransferId,
+        progress: Option<VerificationProgress>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+            item.verification = progress;
             cx.notify();
         }
     }
@@ -263,6 +277,7 @@ impl TransferQueue {
             item.speed = 0.;
             item.streaming_total = false;
             item.active_files.clear();
+            item.verification = None;
             if was_active {
                 self.active = self.active.saturating_sub(1);
                 self.update_idle_sleep_prevention(cx);
@@ -386,6 +401,13 @@ impl TransferQueue {
         let (mut status_text, status_color) = match &item.status {
             TransferStatus::Queued => ("等待中".to_string(), theme.muted_foreground),
             TransferStatus::Awaiting => ("等待确认".to_string(), theme.warning),
+            TransferStatus::Running if let Some(check) = item.verification => (
+                format!("正在校验 {}%", check.percent()),
+                theme.muted_foreground,
+            ),
+            TransferStatus::Running if !item.streaming_total && item.transferred == item.total => {
+                ("正在完成传输".to_string(), theme.muted_foreground)
+            }
             TransferStatus::Running => {
                 let speed = format_speed(item.speed);
                 let eta = if !item.streaming_total && item.total > item.transferred {
