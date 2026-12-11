@@ -1,4 +1,4 @@
-package com.amov.blip.mobile;
+package cc.rbo.blip.mobile;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;

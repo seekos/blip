@@ -1,6 +1,6 @@
 name: BlipMobile
 options:
-  bundleIdPrefix: com.amov
+  bundleIdPrefix: cc.rbo
   deploymentTarget:
     iOS: "16.0"
   generateEmptyDirectories: true
@@ -24,7 +24,7 @@ targets:
         buildPhase: resources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.amov.Blip.mobile
+        PRODUCT_BUNDLE_IDENTIFIER: cc.rbo.blip.mobile
         PRODUCT_NAME: Blip
         INFOPLIST_FILE: Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

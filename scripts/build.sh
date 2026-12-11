@@ -4,7 +4,7 @@
 #
 # 产物：
 #   macOS: dist/Blip.app + dist/Blip-<version>-macos-<arch>.dmg
-#   Linux: dist/blip + dist/install.sh + 桌面入口与图标
+#   Linux: dist/blip + dist/install.sh + 桌面入口与图标，指定 x64 时额外生成 .tar.gz
 #   Windows: dist/Blip-<version>-windows-<arch>.exe
 #   Mobile: dist/Blip-<version>-ios-*.ipa + dist/Blip-<version>-android-*.apk
 #
@@ -14,6 +14,8 @@
 #   scripts/build.sh debug          # debug 构建
 #   scripts/build.sh --no-mobile    # 仅构建桌面端
 #   scripts/build.sh --mobile ios   # 仅额外打包指定移动端
+#   scripts/build.sh -t windows-x64 # 构建 Windows x64
+#   scripts/build.sh -t linux-x64   # 构建 Linux x64
 #   scripts/build.sh --no-clean     # 增量构建，不清空 dist/
 #   scripts/build.sh --no-icon      # macOS 跳过图标检查
 #
@@ -23,16 +25,18 @@ cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 
 PROFILE="release"
-CLEAN=1
+CLEAN=""
 WITH_ICON=1
 VERSION=""
 MOBILE_TARGET="auto"
+DESKTOP_TARGET=""
 VERSION_FILE="${ROOT}/.blip-build-version"
 LEGACY_VERSION_FILE="${ROOT}/.macscp-build-version"
 
 usage() {
-  echo "用法：scripts/build.sh [debug|release] [-v VERSION] [--mobile TARGET|--no-mobile] [--no-clean] [--no-icon]"
-  echo "  --mobile TARGET  打包 ios、android 或 all（默认 all）"
+  echo "用法：scripts/build.sh [debug|release] [-v VERSION] [-t TARGET] [--mobile TARGET|--no-mobile] [--clean|--no-clean] [--no-icon]"
+  echo "  -t, --target     构建 windows-x64 或 linux-x64，默认保留 dist/ 并跳过移动端"
+  echo "  --mobile TARGET  打包 ios、android 或 all（默认按主机选择）"
   echo "  --no-mobile      仅构建桌面端"
 }
 
@@ -43,6 +47,12 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] && [ -n "$2" ] \
         || { echo "$1 后缺少版本号" >&2; exit 1; }
       VERSION="$2"
+      shift
+      ;;
+    -t|--target)
+      [ $# -ge 2 ] && [ -n "$2" ] \
+        || { echo "$1 后缺少目标（windows-x64 或 linux-x64）" >&2; exit 1; }
+      DESKTOP_TARGET="$2"
       shift
       ;;
     --clean)       CLEAN=1 ;;
@@ -84,11 +94,20 @@ case "${MOBILE_TARGET}" in
   ""|auto|ios|android|all) ;;
   *) echo "移动端目标无效：${MOBILE_TARGET}（应为 ios、android 或 all）" >&2; exit 1 ;;
 esac
-
-case "${PROFILE}" in
-  debug)   CARGO_FLAGS="" ;;
-  release) CARGO_FLAGS="--release" ;;
+case "${DESKTOP_TARGET}" in
+  "") CLEAN=${CLEAN:-1} ;;
+  windows-x64|linux-x64)
+    case "${MOBILE_TARGET}" in
+      ""|auto) MOBILE_TARGET="" ;;
+      *) echo "指定桌面目标时不能同时使用 --mobile" >&2; exit 1 ;;
+    esac
+    CLEAN=${CLEAN:-0}
+    ;;
+  *) echo "桌面目标无效：${DESKTOP_TARGET}（应为 windows-x64 或 linux-x64）" >&2; exit 1 ;;
 esac
+
+CARGO_FLAGS=(--locked)
+[ "${PROFILE}" = "release" ] && CARGO_FLAGS+=(--release)
 
 DIST="${ROOT}/dist"
 SVG="${ROOT}/assets/icon/blip-icon.svg"
@@ -108,6 +127,79 @@ if [ "${CLEAN}" = "1" ]; then
   fi
 fi
 mkdir -p "${DIST}"
+
+build_windows() {
+  local target="x86_64-pc-windows-msvc"
+  local output="${DIST}/Blip-${VERSION}-windows-x86_64.exe"
+  local cargo_command=(cargo build)
+  local tool
+  case "${PLATFORM}" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    Darwin|Linux)
+      command -v cargo-xwin >/dev/null \
+        || { echo "交叉编译 Windows x64 需要 cargo-xwin（cargo install cargo-xwin --locked）" >&2; exit 1; }
+      for tool in clang-cl lld-link llvm-rc; do
+        command -v "${tool}" >/dev/null \
+          || { echo "交叉编译 Windows x64 需要 PATH 中的 ${tool}" >&2; exit 1; }
+      done
+      cargo_command=(cargo xwin build)
+      ;;
+    *) echo "不支持的 Windows x64 构建主机：${PLATFORM}" >&2; exit 1 ;;
+  esac
+  echo "→ 构建 Windows x64（${PROFILE}）"
+  "${cargo_command[@]}" "${CARGO_FLAGS[@]}" --target "${target}" --target-dir "${ROOT}/target" \
+    --config 'target.x86_64-pc-windows-msvc.rustflags=["-C","target-feature=+crt-static"]'
+  cp "${ROOT}/target/${target}/${PROFILE}/blip.exe" "${output}"
+  printf '%s\n' "${VERSION}" > "${VERSION_FILE}"
+  du -sh "${output}"
+}
+
+build_linux() {
+  local binary="${ROOT}/target/${PROFILE}/blip"
+  local target="x86_64-unknown-linux-gnu"
+  echo "→ 构建 Linux（${PROFILE}）"
+  if [ "${DESKTOP_TARGET}" != "linux-x64" ]; then
+    cargo build "${CARGO_FLAGS[@]}" --target-dir "${ROOT}/target"
+  elif [ "${PLATFORM}" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
+    cargo build "${CARGO_FLAGS[@]}" --target "${target}" --target-dir "${ROOT}/target"
+    binary="${ROOT}/target/${target}/${PROFILE}/blip"
+  else
+    command -v docker >/dev/null && docker info >/dev/null 2>&1 \
+      || { echo "从其他平台构建 Linux x64 需要已启动的 Docker" >&2; exit 1; }
+    local image="blip-build-linux-x64:local"
+    local cache="${ROOT}/target/docker-linux-x64"
+    mkdir -p "${cache}"
+    docker build --platform linux/amd64 -t "${image}" \
+      -f "${ROOT}/scripts/linux-x64.Dockerfile" "${ROOT}/scripts"
+    docker run --rm --platform linux/amd64 \
+      --user "$(id -u):$(id -g)" -e HOME=/build -e CARGO_HOME=/build/cargo \
+      --mount "type=bind,source=${ROOT},target=/src,readonly" \
+      --mount "type=bind,source=${cache},target=/build" \
+      -w /src "${image}" cargo build "${CARGO_FLAGS[@]}" --target "${target}" --target-dir /build
+    binary="${cache}/${target}/${PROFILE}/blip"
+  fi
+
+  cp "${binary}" "${DIST}/blip"
+  cp "${ROOT}/assets/linux/cc.rbo.blip.desktop" "${DIST}/cc.rbo.blip.desktop"
+  cp "${ROOT}/docs/app-icon.png" "${DIST}/blip-app.png"
+  cp "${ROOT}/scripts/install-linux.sh" "${DIST}/install.sh"
+  chmod 644 "${DIST}/cc.rbo.blip.desktop" "${DIST}/blip-app.png"
+  chmod +x "${DIST}/blip" "${DIST}/install.sh"
+  if [ "${DESKTOP_TARGET}" = "linux-x64" ]; then
+    local output="${DIST}/Blip-${VERSION}-linux-x86_64.tar.gz"
+    COPYFILE_DISABLE=1 tar --format ustar -C "${DIST}" -czf "${output}" \
+      blip install.sh cc.rbo.blip.desktop blip-app.png
+    du -sh "${output}"
+  fi
+  printf '%s\n' "${VERSION}" > "${VERSION_FILE}"
+  du -sh "${DIST}/blip"
+  echo "  安装：cd \"${DIST}\" && sudo ./install.sh"
+}
+
+case "${DESKTOP_TARGET}" in
+  windows-x64) build_windows; exit 0 ;;
+  linux-x64) build_linux; exit 0 ;;
+esac
 
 build_mobile() {
   local target="$1"
@@ -145,42 +237,13 @@ case "${MOBILE_TARGET}" in
 esac
 
 if [ "${PLATFORM}" = "Linux" ]; then
-  echo "→ cargo build ${PROFILE}"
-  # shellcheck disable=SC2086
-  cargo build --locked ${CARGO_FLAGS}
-
-  cp "${ROOT}/target/${PROFILE}/blip" "${DIST}/blip"
-  cp "${ROOT}/assets/linux/com.amov.Blip.desktop" "${DIST}/com.amov.Blip.desktop"
-  cp "${ROOT}/docs/app-icon.png" "${DIST}/blip-app.png"
-  cp "${ROOT}/scripts/install-linux.sh" "${DIST}/install.sh"
-  chmod 644 "${DIST}/com.amov.Blip.desktop" "${DIST}/blip-app.png"
-  chmod +x "${DIST}/blip" "${DIST}/install.sh"
-  printf '%s\n' "${VERSION}" > "${VERSION_FILE}"
-
-  ELAPSED=$(( $(date +%s) - START ))
-  echo
-  echo "产物（${PROFILE}，${ELAPSED}s）："
-  du -sh "${DIST}/blip" | awk -v p="${DIST}/blip" '{printf "  %-6s %s\n", $1, p}'
-  echo "  安装：cd \"${DIST}\" && sudo ./install.sh"
+  build_linux
   exit 0
 fi
 
 case "${PLATFORM}" in
   MINGW*|MSYS*|CYGWIN*)
-    echo "→ cargo build ${PROFILE}"
-    # shellcheck disable=SC2086
-    cargo build --locked ${CARGO_FLAGS}
-
-    ARCH=$(uname -m)
-    [ "${ARCH}" = "x86_64" ] || { echo "当前只构建 Windows x64" >&2; exit 1; }
-    OUTPUT="${DIST}/Blip-${VERSION}-windows-x86_64.exe"
-    cp "${ROOT}/target/${PROFILE}/blip.exe" "${OUTPUT}"
-    printf '%s\n' "${VERSION}" > "${VERSION_FILE}"
-
-    ELAPSED=$(( $(date +%s) - START ))
-    echo
-    echo "产物（${PROFILE}，${ELAPSED}s）："
-    du -sh "${OUTPUT}" | awk -v p="${OUTPUT}" '{printf "  %-6s %s\n", $1, p}'
+    build_windows
     exit 0
     ;;
 esac

@@ -54,7 +54,7 @@ fn main() {
             #[cfg(target_os = "linux")]
             window_decorations: Some(WindowDecorations::Client),
             #[cfg(target_os = "linux")]
-            app_id: Some("com.amov.Blip".into()),
+            app_id: Some("cc.rbo.blip".into()),
             #[cfg(target_os = "linux")]
             icon: ui::app_icon::linux_window_icon(),
             ..TitleBar::window_options()

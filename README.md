@@ -185,6 +185,8 @@ scripts/build.sh -v 0.2.0       # 指定本次构建版本；下次构建会沿�
 scripts/build.sh --mobile ios   # 桌面端 + iOS IPA（仅 macOS）
 scripts/build.sh --mobile android # 桌面端 + Android APK（macOS/Linux）
 scripts/build.sh --no-mobile    # 仅构建桌面端
+scripts/build.sh -t windows-x64 # 构建 Windows x64 发布包
+scripts/build.sh -t linux-x64   # 构建 Linux x64 发布包
 cargo test --all-features       # 运行完整测试
 ```
 
@@ -218,7 +220,7 @@ GitHub Actions 会在三个原生构建环境中并行生成桌面端发布包�
 移动端由本机统一构建脚本根据参数生成 `Blip-<version>-ios-*.ipa`、
 `Blip-<version>-ios-simulator-*.zip` 或 `Blip-<version>-android-*.apk`。
 
-Linux 构建完成后直接安装；Wayland/GNOME 会用 `com.amov.Blip` 的应用 ID 匹配命名图标：
+Linux 构建完成后直接安装；Wayland/GNOME 会用 `cc.rbo.blip` 的应用 ID 匹配命名图标：
 
 ```bash
 cd dist
@@ -228,19 +230,38 @@ blip
 
 不使用 `sudo` 时会安装到 `~/.local`；已运行的旧进程需要退出后重新启动。
 
-可在 Actions 中手动运行“跨平台打包”，推送 `v*` 标签时也会自动执行。Windows release
-必须使用 Windows SDK 的 `fxc.exe` 编译 GPUI 着色器，因此不能从 macOS 直接交叉生成可靠的发布包。
+可在 Actions 中手动运行“跨平台打包”，推送 `v*` 标签时也会自动执行。
 
-Windows 请安装 Rust、Visual Studio C++ Build Tools、Windows SDK 和 Git for Windows，
-然后在 Git Bash 中执行：
+### 在 macOS 上打包 Windows 和 Linux
+
+Windows x64 用 `cargo-xwin`、LLVM 和 MSVC 目标。首次构建时，`cargo-xwin` 会下载
+Microsoft C 运行库和 Windows SDK。项目内置了交叉构建所需的 Direct3D 着色器字节码。
 
 ```bash
-./scripts/build.sh
-./scripts/build.sh -v 0.2.0
+brew install llvm lld
+export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
+cargo install cargo-xwin --locked
+rustup target add x86_64-pc-windows-msvc
+./scripts/build.sh -t windows-x64
 ```
 
-Windows 产物是可直接运行的单个 `.exe`：已嵌入应用图标，并使用 GUI 子系统启动，运行时
-不会弹出命令行窗口。
+Linux x64 使用运行中的 Docker，在 Debian 12 的 `linux/amd64` 容器内编译。Apple Silicon
+上的 Docker 需支持运行 `linux/amd64` 容器。使用 Colima 时，可通过
+`colima start --vm-type vz --vz-rosetta` 启动。Linux x64 主机执行同一命令时会直接使用本机
+Rust 和系统图形库。
+
+```bash
+./scripts/build.sh -t linux-x64
+```
+
+两个目标默认构建 release，跳过移动端并保留 `dist/` 内其他平台的产物。Windows 输出
+`dist/Blip-<version>-windows-x86_64.exe`，已嵌入应用图标、使用 GUI 子系统并静态链接
+Visual C++ 运行库。Linux 输出
+`dist/Blip-<version>-linux-x86_64.tar.gz`，内含可执行文件、安装脚本、桌面入口和 PNG 图标。
+容器构建的 Linux 包需要 glibc 2.35 或更新版本。
+
+在 Windows 上原生构建时，安装 Rust、Visual Studio C++ Build Tools、Windows SDK 和
+Git for Windows，再在 Git Bash 中运行 `./scripts/build.sh -t windows-x64`。
 
 应用会在最右下角显示版本号，并在启动后异步检查 GitHub Releases。发现新版本时会用应用内
 模态框提示，可直接打开发布页下载当前平台的新版本；检查失败不会影响连接和传输。

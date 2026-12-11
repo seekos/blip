@@ -112,3 +112,5 @@ block = { path = "vendor/block" }
 # age 0.11 still uses i18n-embed-fl 0.9.4, whose proc-macro-error2 dependency is
 # unmaintained and rejected by future Rust. This local copy uses its maintained fork.
 i18n-embed-fl = { path = "vendor/i18n-embed-fl" }
+# The Windows renderer uses the SDK's shader compiler on the build host.
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }

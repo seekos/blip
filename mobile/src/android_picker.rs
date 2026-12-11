@@ -15,7 +15,7 @@ fn pick_directory_with_mode(shared: bool) -> Result<Option<String>, String> {
         let activity = gpui_mobile::android::jni::activity(env)?;
         let class = gpui_mobile::android::jni::find_app_class(
             env,
-            "com.amov.blip.mobile.BlipDirectoryPicker",
+            "cc.rbo.blip.mobile.BlipDirectoryPicker",
         )?;
         let result = if shared {
             env.call_static_method(

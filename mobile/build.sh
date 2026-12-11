@@ -111,9 +111,11 @@ prepare_android_host() {
         "$ANDROID_DIR/settings.gradle.kts"
     cp "$SCRIPT_DIR/platform/android/AndroidManifest.xml" \
         "$ANDROID_DIR/app/src/main/AndroidManifest.xml"
-    mkdir -p "$ANDROID_DIR/app/src/main/java/com/amov/blip/mobile"
-    cp "$SCRIPT_DIR"/platform/android/Blip*.java \
-        "$ANDROID_DIR/app/src/main/java/com/amov/blip/mobile/"
+    local java_dir="$ANDROID_DIR/app/src/main/java"
+    # 清理旧版生成的 Java 文件，避免升级后 Gradle 同时编译两套包。
+    rm -f "$java_dir/com/amov/blip/mobile/"Blip{Activity,BackgroundService,DirectoryPicker}.java
+    mkdir -p "$java_dir/cc/rbo/blip/mobile"
+    cp "$SCRIPT_DIR"/platform/android/Blip*.java "$java_dir/cc/rbo/blip/mobile/"
     mkdir -p "$ANDROID_DIR/app/src/main/java/dev/gpui/mobile"
     cp "$SCRIPT_DIR/platform/android/GpuiPathPicker.java" \
         "$ANDROID_DIR/app/src/main/java/dev/gpui/mobile/GpuiPathPicker.java"
@@ -238,7 +240,7 @@ build_ios() {
         open -a Simulator
         xcrun simctl bootstatus "$simulator" -b
         xcrun simctl install "$simulator" "$product"
-        xcrun simctl launch --terminate-running-process "$simulator" com.amov.Blip.mobile
+        xcrun simctl launch --terminate-running-process "$simulator" cc.rbo.blip.mobile
     else
         echo "真机安装请在生成的 Xcode 工程中选择签名团队，或设置 BLIP_DEVELOPMENT_TEAM 后重试。"
     fi
@@ -343,7 +345,7 @@ build_android() {
     local adb="$sdk/platform-tools/adb"
     [ -x "$adb" ] || { echo "找不到 adb；APK 已生成。" >&2; exit 1; }
     "$adb" install -r "$apk"
-    "$adb" shell am start -n com.amov.blip.mobile/.BlipActivity
+    "$adb" shell am start -n cc.rbo.blip.mobile/.BlipActivity
 }
 
 case "$PLATFORM" in

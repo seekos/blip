@@ -26,7 +26,7 @@
       android:supportsRtl="true"
       android:theme="@style/GpuiTheme">
     <activity
-        android:name="com.amov.blip.mobile.BlipActivity"
+        android:name="cc.rbo.blip.mobile.BlipActivity"
         android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
         android:exported="true"
         android:launchMode="singleTask"
@@ -40,7 +40,7 @@
       </intent-filter>
     </activity>
     <service
-        android:name="com.amov.blip.mobile.BlipBackgroundService"
+        android:name="cc.rbo.blip.mobile.BlipBackgroundService"
         android:exported="false"
         android:foregroundServiceType="connectedDevice"
         android:stopWithTask="false" />
@@ -54,7 +54,7 @@
         android:exported="false"
         android:theme="@android:style/Theme.Translucent.NoTitleBar" />
     <activity
-        android:name="com.amov.blip.mobile.BlipDirectoryPicker"
+        android:name="cc.rbo.blip.mobile.BlipDirectoryPicker"
         android:exported="false"
         android:theme="@android:style/Theme.Translucent.NoTitleBar" />
   </application>

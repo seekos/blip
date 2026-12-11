@@ -1,4 +1,4 @@
-package com.amov.blip.mobile;
+package cc.rbo.blip.mobile;
 
 import android.app.Notification;
 import android.app.NotificationChannel;

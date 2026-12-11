@@ -3268,7 +3268,7 @@ fn safe_area_insets() -> (f32, f32, f32, f32) {
             let activity = gpui_mobile::android::jni::activity(env)?;
             let class = gpui_mobile::android::jni::find_app_class(
                 env,
-                "com.amov.blip.mobile.BlipActivity",
+                "cc.rbo.blip.mobile.BlipActivity",
             )?;
             let result = env
                 .call_static_method(

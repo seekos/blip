@@ -13,11 +13,11 @@ val releaseSigningConfigured = listOf(
 ).all { !it.isNullOrBlank() }
 
 android {
-    namespace = "com.amov.blip.mobile"
+    namespace = "cc.rbo.blip.mobile"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.amov.blip.mobile"
+        applicationId = "cc.rbo.blip.mobile"
         minSdk = 26
         targetSdk = 36
         versionCode = 1

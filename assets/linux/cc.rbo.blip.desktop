@@ -8,4 +8,4 @@ Icon=blip-app
 Terminal=false
 Categories=Network;FileTransfer;
 StartupNotify=true
-StartupWMClass=com.amov.Blip
+StartupWMClass=cc.rbo.blip

@@ -62,6 +62,6 @@ jobs:
           path: |
             dist/blip
             dist/install.sh
-            dist/com.amov.Blip.desktop
+            dist/cc.rbo.blip.desktop
             dist/blip-app.png
           if-no-files-found: error
