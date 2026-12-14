@@ -40,11 +40,11 @@ use super::remote_tree;
 use super::session::{self, TransferPool, join_remote};
 use super::types::{
     EntryKind, ExistingPolicy, SftpEvent, TransferId, TransferOutcome, UploadDecision,
-    VerificationProgress,
 };
 
 /// 一次搬运的块大小。64 KiB 是「进度条平滑」和「系统调用次数」之间的折中。
 const CHUNK_SIZE: usize = 64 * 1024;
+const DOWNLOAD_SAMPLE_SIZE: usize = 4 * 1024;
 
 /// 小文件不值得为断点身份和远端回读校验支付多轮 SFTP 往返。
 const SMALL_FILE_THRESHOLD: u64 = CHUNK_SIZE as u64;
@@ -198,9 +198,7 @@ async fn write_remote_text_with_mode(
         return Err(anyhow!("保存校验失败：远端临时文件长度或类型异常：{temp}"));
     }
     let expected_hash = format_digest(Sha256::digest(content.as_bytes()));
-    let cancel = AtomicBool::new(false);
-    if hash_remote_file(sftp, &temp, content.len() as u64, &cancel, |_| {}).await? != expected_hash
-    {
+    if hash_remote_file(sftp, &temp, content.len() as u64).await? != expected_hash {
         return Err(anyhow!(
             "保存校验失败：远端临时文件内容不一致，原文件未被替换"
         ));
@@ -585,11 +583,7 @@ async fn download_file(
             .map_err(|err| anyhow!("创建本地半成品 {} 失败：{err}", plan.temp.display()))?
     };
 
-    let mut digest = Sha256::new();
-    if plan.offset > 0 {
-        hash_local_prefix(&plan.temp, plan.offset, cancel, &mut digest).await?;
-    }
-
+    let mut sample = Vec::with_capacity(DOWNLOAD_SAMPLE_SIZE);
     let mut buffer = vec![0u8; CHUNK_SIZE];
     let mut transferred = plan.offset;
     let mut speedometer = Speedometer::new(transferred);
@@ -597,9 +591,8 @@ async fn download_file(
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            // 半成品**不删**：它正是下次续传的起点。
-            drop(target);
-            return Err(anyhow!("已取消"));
+            // 先刷新待写数据，保留半成品供下次续传。
+            break;
         }
 
         let read = source
@@ -615,7 +608,10 @@ async fn download_file(
             .await
             .map_err(|err| anyhow!("写入本地文件失败：{err}"))?;
 
-        digest.update(&buffer[..read]);
+        if sample.len() < DOWNLOAD_SAMPLE_SIZE {
+            let sample_len = read.min(DOWNLOAD_SAMPLE_SIZE - sample.len());
+            sample.extend_from_slice(&buffer[..sample_len]);
+        }
         transferred += read as u64;
         if transferred == plan.total || throttle.ready() {
             sink.progress(transferred, plan.total, speedometer.sample(transferred));
@@ -626,6 +622,9 @@ async fn download_file(
         .flush()
         .await
         .map_err(|err| anyhow!("刷新本地文件失败：{err}"))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow!("已取消"));
+    }
 
     if transferred != plan.total {
         return Err(anyhow!(
@@ -638,14 +637,55 @@ async fn download_file(
         sink.progress(transferred, plan.total, speedometer.current());
     }
 
-    // 本地落盘与远端复校验可以同时进行。两者都成功后才能替换正式文件。
+    // 本地落盘与远端抽样检查并行，两者都成功后才发布文件。
     let sync_target = async {
+        let stored = target
+            .metadata()
+            .await
+            .map_err(|err| anyhow!("读取本地半成品长度失败：{err}"))?
+            .len();
+        if stored != plan.total {
+            return Err(anyhow!(
+                "本地半成品长度异常：预期 {} 字节，实际 {stored} 字节",
+                plan.total
+            ));
+        }
         target
             .sync_all()
             .await
             .map_err(|err| anyhow!("同步本地文件失败：{err}"))
     };
     let verify_source = async {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("已取消"));
+        }
+
+        // SFTP v3 的修改时间只有秒级。抽查本次传输的首段可发现部分等长改写，
+        // 额外读取量不随文件大小增长。续传前缀已在开始前完整核对。
+        if !sample.is_empty() {
+            // 新句柄从单个读取请求开始，避免沿用下载句柄的预读队列。
+            let mut source = sftp
+                .open(remote)
+                .await
+                .map_err(|err| anyhow!("打开远端文件做抽样检查失败：{err}"))?;
+            if plan.offset > 0 {
+                source
+                    .seek(SeekFrom::Start(plan.offset))
+                    .await
+                    .map_err(|err| anyhow!("定位远端校验样本失败：{err}"))?;
+            }
+            let reread = &mut buffer[..sample.len()];
+            source
+                .read_exact(reread)
+                .await
+                .map_err(|err| anyhow!("读取远端校验样本失败：{err}"))?;
+            if reread != sample.as_slice() {
+                return Err(anyhow!(
+                    "远端文件在下载期间发生变化，抽样内容不一致；已保留半成品"
+                ));
+            }
+        }
+
         let current = read_remote_identity(sftp, remote, plan.total).await?;
         if current != plan.identity {
             return Err(anyhow!(
@@ -653,26 +693,9 @@ async fn download_file(
             ));
         }
 
-        // 元数据可能没有 mtime，或者同一秒内发生等长改写。比较两次读取的内容，
-        // 避免把撕裂快照发布为本地目标文件。
-        let downloaded_hash = format_digest(digest.finalize());
-        let remote_hash = hash_remote_file(sftp, remote, plan.total, cancel, |checked| {
-            sink.verification(Some(VerificationProgress {
-                checked,
-                total: plan.total,
-            }));
-        })
-        .await?;
-        if downloaded_hash != remote_hash {
-            return Err(anyhow!(
-                "远端文件在下载或校验期间发生变化，校验值不一致；已保留半成品"
-            ));
-        }
         Ok(())
     };
-    let result = tokio::try_join!(sync_target, verify_source);
-    sink.verification(None);
-    result?;
+    tokio::try_join!(sync_target, verify_source)?;
     drop(target);
 
     if cancel.load(Ordering::Relaxed) {
@@ -684,7 +707,7 @@ async fn download_file(
     Ok(())
 }
 
-/// 目录内小文件快速路径：不为几 KiB 数据逐个写断点标记、fsync 和二次回读。
+/// 目录内小文件快速路径：省去逐个文件的断点标记、fsync 和抽样检查。
 ///
 /// 数据仍先写 `.filepart`，完整读到目录扫描得到的长度后才原子替换目标。
 async fn download_small_file(
@@ -817,43 +840,7 @@ async fn download_prefix_matches(
     Ok(true)
 }
 
-async fn hash_local_prefix(
-    path: &Path,
-    len: u64,
-    cancel: &AtomicBool,
-    digest: &mut Sha256,
-) -> Result<()> {
-    let mut file = open_local_read_no_follow(path)
-        .await
-        .map_err(|err| anyhow!("读取本地下载断点 {} 失败：{err}", path.display()))?;
-    let mut remaining = len;
-    let mut buffer = vec![0u8; CHUNK_SIZE];
-    while remaining > 0 {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(anyhow!("已取消"));
-        }
-        let wanted = usize::try_from(remaining.min(CHUNK_SIZE as u64)).unwrap_or(CHUNK_SIZE);
-        let read = file
-            .read(&mut buffer[..wanted])
-            .await
-            .map_err(|err| anyhow!("读取本地下载断点失败：{err}"))?;
-        if read == 0 {
-            return Err(anyhow!("本地下载断点短于记录长度"));
-        }
-        digest.update(&buffer[..read]);
-        remaining -= read as u64;
-    }
-    Ok(())
-}
-
-async fn hash_remote_file(
-    sftp: &SftpSession,
-    path: &str,
-    total: u64,
-    cancel: &AtomicBool,
-    mut progress: impl FnMut(u64),
-) -> Result<String> {
-    progress(0);
+async fn hash_remote_file(sftp: &SftpSession, path: &str, total: u64) -> Result<String> {
     let mut file = sftp
         .open(path)
         .await
@@ -861,11 +848,7 @@ async fn hash_remote_file(
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; CHUNK_SIZE];
     let mut checked = 0;
-    let mut throttle = Throttle::new(PROGRESS_INTERVAL);
     loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(anyhow!("已取消"));
-        }
         let read = file
             .read(&mut buffer)
             .await
@@ -878,15 +861,9 @@ async fn hash_remote_file(
             return Err(anyhow!("远端文件在校验期间变长：{path}"));
         }
         digest.update(&buffer[..read]);
-        if checked < total && throttle.ready() {
-            progress(checked);
-        }
     }
     if checked != total {
         return Err(anyhow!("远端文件在校验期间变短：{path}"));
-    }
-    if checked != 0 {
-        progress(checked);
     }
     Ok(format_digest(digest.finalize()))
 }
@@ -1508,7 +1485,6 @@ pub trait UploadSink: Send {
     fn started(&mut self, total: u64, resumed_from: u64);
     /// 本文件已写入 `transferred` 字节（含续传偏移），`speed` 是字节/秒。
     fn progress(&mut self, transferred: u64, total: u64, speed: f64);
-    fn verification(&mut self, progress: Option<VerificationProgress>);
 }
 
 /// 单文件上传：一条 `TransferId` 对应一条队列行。
@@ -1543,13 +1519,6 @@ impl UploadSink for RowSink<'_> {
             speed,
         });
     }
-
-    fn verification(&mut self, progress: Option<VerificationProgress>) {
-        let _ = self.events.send(SftpEvent::TransferVerificationProgress {
-            id: self.id,
-            progress,
-        });
-    }
 }
 
 #[derive(Default)]
@@ -1559,7 +1528,6 @@ struct ConcurrentBatchProgress {
     completed_files: usize,
     total_files: usize,
     active_files: Vec<String>,
-    verification: VerificationProgress,
 }
 
 /// 并发目录传输的进度汇总器。每个文件持有自己的 `file_transferred`，只把增量加到整批。
@@ -1568,7 +1536,6 @@ struct ConcurrentBatchSink {
     events: flume::Sender<SftpEvent>,
     shared: Arc<Mutex<ConcurrentBatchProgress>>,
     file_transferred: u64,
-    file_verification: Option<VerificationProgress>,
 }
 
 impl ConcurrentBatchSink {
@@ -1582,7 +1549,6 @@ impl ConcurrentBatchSink {
             events: events.clone(),
             shared,
             file_transferred: 0,
-            file_verification: None,
         }
     }
 
@@ -1702,26 +1668,6 @@ impl UploadSink for ConcurrentBatchSink {
             transferred: aggregate,
             total,
             speed,
-        });
-    }
-
-    fn verification(&mut self, progress: Option<VerificationProgress>) {
-        let previous = std::mem::replace(&mut self.file_verification, progress);
-        if previous.is_none() && progress.is_none() {
-            return;
-        }
-        let mut shared = self
-            .shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = previous.unwrap_or_default();
-        let current = progress.unwrap_or_default();
-        shared.verification.checked =
-            shared.verification.checked - previous.checked + current.checked;
-        shared.verification.total = shared.verification.total - previous.total + current.total;
-        let _ = self.events.send(SftpEvent::TransferVerificationProgress {
-            id: self.id,
-            progress: (shared.verification.total > 0).then_some(shared.verification),
         });
     }
 }
@@ -2920,7 +2866,7 @@ async fn download_dir_inner(
             let result = if file.size <= SMALL_FILE_THRESHOLD {
                 download_small_file(sftp, &file.remote, &target, file.size, cancel, &mut sink).await
             } else {
-                // 大文件仍保留断点身份、fsync 和远端内容复校验。
+                // 大文件保留断点身份、fsync 和远端内容抽样。
                 match plan_download(sftp, &file.remote, &target, file.size, true, cancel).await {
                     Ok(plan) => {
                         download_file(sftp, &file.remote, &target, &plan, cancel, &mut sink).await

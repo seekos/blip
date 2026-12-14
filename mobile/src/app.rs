@@ -34,7 +34,7 @@ use crate::sftp::session::format_size;
 use crate::sftp::types::{
     AuthMethod, EntryKind, ErrorContext, ExistingPolicy, FileEntry, HostKeyDecision, HostKeyPrompt,
     RemoteProtocol, SessionConfig, SftpCommand, SftpEvent, TransferDirection, TransferId,
-    TransferOutcome, UploadConflict, UploadDecision, VerificationProgress,
+    TransferOutcome, UploadConflict, UploadDecision,
 };
 use crate::update::AvailableUpdate;
 
@@ -134,7 +134,6 @@ struct TransferRow {
     speed: f64,
     completed_files: usize,
     total_files: usize,
-    verification: Option<VerificationProgress>,
     state: TransferState,
 }
 
@@ -1245,7 +1244,6 @@ impl MobileApp {
                 speed: 0.,
                 completed_files: 0,
                 total_files: 0,
-                verification: None,
                 state: TransferState::Queued,
             },
         );
@@ -1498,12 +1496,6 @@ impl MobileApp {
                 }
                 cx.notify();
             }
-            SftpEvent::TransferVerificationProgress { id, progress } => {
-                if let Some(row) = self.transfer_mut(id) {
-                    row.verification = progress;
-                }
-                cx.notify();
-            }
             SftpEvent::TransferFileProgress {
                 id,
                 completed,
@@ -1519,7 +1511,6 @@ impl MobileApp {
             SftpEvent::TransferCompleted { id, outcome } => {
                 if let Some(row) = self.transfer_mut(id) {
                     row.speed = 0.;
-                    row.verification = None;
                     row.state = match outcome {
                         TransferOutcome::Completed => TransferState::Completed,
                         TransferOutcome::Partial(message) => TransferState::Partial(message),
@@ -2553,9 +2544,6 @@ impl MobileApp {
                             TransferDirection::Download => (ICON_DOWNLOAD, cx.theme().success),
                         };
                         let status = match row.state {
-                            TransferState::Running if let Some(check) = row.verification => {
-                                format!("正在校验 {}%", check.percent())
-                            }
                             TransferState::Running if total > 0 && row.transferred == total => {
                                 "正在完成传输".to_string()
                             }

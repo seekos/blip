@@ -643,12 +643,6 @@ impl Workspace {
                 });
             }
 
-            SftpEvent::TransferVerificationProgress { id, progress } => {
-                self.transfers.update(cx, |queue, cx| {
-                    queue.verification_progress(id, progress, cx)
-                });
-            }
-
             SftpEvent::TransferFileProgress {
                 id,
                 completed,

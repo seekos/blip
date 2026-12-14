@@ -180,11 +180,12 @@ Blip 使用 GPUI Kit 构建界面，SSH/SFTP 操作则运行在独立 Tokio 线�
 ## 构建与测试
 
 ```bash
-scripts/build.sh                # 默认构建桌面端及当前系统支持的移动端
+scripts/build.sh                # macOS 上构建 macOS、Windows x64、Linux x64、iOS 和 Android
 scripts/build.sh -v 0.2.0       # 指定本次构建版本；下次构建会沿用
 scripts/build.sh --mobile ios   # 桌面端 + iOS IPA（仅 macOS）
 scripts/build.sh --mobile android # 桌面端 + Android APK（macOS/Linux）
 scripts/build.sh --no-mobile    # 仅构建桌面端
+scripts/build.sh --no-mobile --no-cross # 只构建当前平台的桌面端
 scripts/build.sh -t windows-x64 # 构建 Windows x64 发布包
 scripts/build.sh -t linux-x64   # 构建 Linux x64 发布包
 cargo test --all-features       # 运行完整测试
@@ -239,22 +240,26 @@ Microsoft C 运行库和 Windows SDK。项目内置了交叉构建所需的 Dire
 
 ```bash
 brew install llvm lld
-export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
 cargo install cargo-xwin --locked
 rustup target add x86_64-pc-windows-msvc
 ./scripts/build.sh -t windows-x64
 ```
 
-Linux x64 使用运行中的 Docker，在 Debian 12 的 `linux/amd64` 容器内编译。Apple Silicon
-上的 Docker 需支持运行 `linux/amd64` 容器。使用 Colima 时，可通过
-`colima start --vm-type vz --vz-rosetta` 启动。Linux x64 主机执行同一命令时会直接使用本机
-Rust 和系统图形库。
+Linux x64 在 Debian 12 的 `linux/amd64` Docker 容器内编译。Apple Silicon 上的 Docker
+需支持运行 `linux/amd64` 容器。macOS 上可用 `brew install docker colima` 准备环境。
+当前 Docker 无法连接时，脚本会尝试启动专用的 Colima 实例 `blip-build`，并仅为本次构建使用其
+Docker context。已设置 `DOCKER_HOST` 或 `DOCKER_CONTEXT` 时，脚本沿用指定的连接。
+构建完成后可通过 `colima stop blip-build` 停止该实例。
+
+Linux x64 主机执行同一命令时会直接使用本机 Rust 和系统图形库。准备好两套构建环境后，在
+macOS 上运行 `./scripts/build.sh --no-mobile` 即可一次生成三个桌面平台的发布包。
 
 ```bash
 ./scripts/build.sh -t linux-x64
 ```
 
-两个目标默认构建 release，跳过移动端并保留 `dist/` 内其他平台的产物。Windows 输出
+指定 `-t windows-x64` 或 `-t linux-x64` 时，脚本默认构建所选平台的 release 包，并保留
+`dist/` 内其他平台的产物。Windows 输出
 `dist/Blip-<version>-windows-x86_64.exe`，已嵌入应用图标、使用 GUI 子系统并静态链接
 Visual C++ 运行库。Linux 输出
 `dist/Blip-<version>-linux-x86_64.tar.gz`，内含可执行文件、安装脚本、桌面入口和 PNG 图标。

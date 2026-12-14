@@ -4,15 +4,16 @@
 #
 # 产物：
 #   macOS: dist/Blip.app + dist/Blip-<version>-macos-<arch>.dmg
-#   Linux: dist/blip + dist/install.sh + 桌面入口与图标，指定 x64 时额外生成 .tar.gz
+#   Linux: dist/blip + dist/install.sh + 桌面入口与图标，构建 x64 发布包时额外生成 .tar.gz
 #   Windows: dist/Blip-<version>-windows-<arch>.exe
 #   Mobile: dist/Blip-<version>-ios-*.ipa + dist/Blip-<version>-android-*.apk
 #
 # 用法：
-#   scripts/build.sh                # release 构建桌面端及当前系统支持的移动端
+#   scripts/build.sh                # macOS 上构建三个桌面平台及 iOS、Android
 #   scripts/build.sh -v 0.2.0       # 指定版本号
 #   scripts/build.sh debug          # debug 构建
 #   scripts/build.sh --no-mobile    # 仅构建桌面端
+#   scripts/build.sh --no-cross     # 仅构建当前平台的桌面端及所选移动端
 #   scripts/build.sh --mobile ios   # 仅额外打包指定移动端
 #   scripts/build.sh -t windows-x64 # 构建 Windows x64
 #   scripts/build.sh -t linux-x64   # 构建 Linux x64
@@ -30,14 +31,17 @@ WITH_ICON=1
 VERSION=""
 MOBILE_TARGET="auto"
 DESKTOP_TARGET=""
+WITH_CROSS=1
 VERSION_FILE="${ROOT}/.blip-build-version"
 LEGACY_VERSION_FILE="${ROOT}/.macscp-build-version"
 
 usage() {
-  echo "用法：scripts/build.sh [debug|release] [-v VERSION] [-t TARGET] [--mobile TARGET|--no-mobile] [--clean|--no-clean] [--no-icon]"
+  echo "用法：scripts/build.sh [debug|release] [-v VERSION] [-t TARGET] [--mobile TARGET|--no-mobile] [--no-cross] [--clean|--no-clean] [--no-icon]"
+  echo "  macOS 默认构建 macOS、Windows x64 和 Linux x64 桌面端"
   echo "  -t, --target     构建 windows-x64 或 linux-x64，默认保留 dist/ 并跳过移动端"
   echo "  --mobile TARGET  打包 ios、android 或 all（默认按主机选择）"
   echo "  --no-mobile      仅构建桌面端"
+  echo "  --no-cross       仅构建当前平台的桌面端及所选移动端"
 }
 
 while [ $# -gt 0 ]; do
@@ -59,6 +63,7 @@ while [ $# -gt 0 ]; do
     --no-clean)    CLEAN=0 ;;
     --no-icon)     WITH_ICON=0 ;;
     --no-mobile)   MOBILE_TARGET="" ;;
+    --no-cross)    WITH_CROSS=0 ;;
     --mobile)
       [ $# -ge 2 ] && [ -n "$2" ] \
         || { echo "$1 后缺少目标（ios、android 或 all）" >&2; exit 1; }
@@ -110,10 +115,76 @@ CARGO_FLAGS=(--locked)
 [ "${PROFILE}" = "release" ] && CARGO_FLAGS+=(--release)
 
 DIST="${ROOT}/dist"
+WINDOWS_OUTPUT="${DIST}/Blip-${VERSION}-windows-x86_64.exe"
+LINUX_X64_OUTPUT="${DIST}/Blip-${VERSION}-linux-x86_64.tar.gz"
 SVG="${ROOT}/assets/icon/blip-icon.svg"
 ICNS="${ROOT}/assets/icon/AppIcon.icns"
 START=$(date +%s)
 PLATFORM=$(uname -s)
+ARCH=$(uname -m)
+WINDOWS_TARGET="x86_64-pc-windows-msvc"
+LINUX_X64_TARGET="x86_64-unknown-linux-gnu"
+
+if [ "${PLATFORM}" != "Darwin" ] || [ -n "${DESKTOP_TARGET}" ]; then
+  WITH_CROSS=0
+fi
+
+WINDOWS_CARGO=(cargo build)
+if [ "${WITH_CROSS}" = "1" ] || [ "${DESKTOP_TARGET}" = "windows-x64" ]; then
+  case "${PLATFORM}" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    Darwin|Linux)
+      command -v cargo-xwin >/dev/null \
+        || { echo "交叉编译 Windows x64 需要 cargo-xwin（cargo install cargo-xwin --locked）" >&2; exit 1; }
+      if [ "${PLATFORM}" = "Darwin" ] && command -v brew >/dev/null && brew_prefix=$(brew --prefix 2>/dev/null); then
+        for toolkit in "${brew_prefix}/opt"/{llvm,lld,llvm@*,lld@*}; do
+          [ ! -d "${toolkit}/bin" ] || PATH="${PATH}:${toolkit}/bin"
+        done
+      fi
+      for tool in clang-cl lld-link llvm-rc; do
+        command -v "${tool}" >/dev/null \
+          || { echo "交叉编译 Windows x64 需要 PATH 中的 ${tool}" >&2; exit 1; }
+      done
+      WINDOWS_CARGO=(cargo xwin build)
+      ;;
+    *) echo "不支持的 Windows x64 构建主机：${PLATFORM}" >&2; exit 1 ;;
+  esac
+fi
+
+DOCKER_CMD=(docker)
+prepare_linux_docker() {
+  command -v docker >/dev/null \
+    || { echo "从其他平台构建 Linux x64 需要 Docker CLI" >&2; return 1; }
+
+  if "${DOCKER_CMD[@]}" info >/dev/null 2>&1; then
+    return
+  fi
+
+  if [ "${PLATFORM}" = "Darwin" ] && [ -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}" ] && command -v colima >/dev/null; then
+    local colima_profile="blip-build"
+    DOCKER_CMD=(docker --context "colima-${colima_profile}")
+    if ! "${DOCKER_CMD[@]}" info >/dev/null 2>&1; then
+      local start_args=(start "${colima_profile}" --activate=false --ssh-config=false)
+      if [ "${ARCH}" = "arm64" ] && ! colima list --json | grep -E '"name"[[:space:]]*:[[:space:]]*"blip-build"' >/dev/null; then
+        start_args+=(--vm-type vz --vz-rosetta)
+      fi
+      echo "→ 启动 Colima 构建实例（${colima_profile}）"
+      colima "${start_args[@]}" || return 1
+    fi
+    if "${DOCKER_CMD[@]}" info >/dev/null 2>&1; then
+      return
+    fi
+  fi
+
+  echo "无法连接 Docker。请启动 Docker，或清除失效的 DOCKER_HOST / DOCKER_CONTEXT 设置。" >&2
+  return 1
+}
+
+if [ "${WITH_CROSS}" = "1" ] || [ "${DESKTOP_TARGET}" = "linux-x64" ]; then
+  if [ "${PLATFORM}" != "Linux" ] || [ "${ARCH}" != "x86_64" ]; then
+    prepare_linux_docker
+  fi
+fi
 
 # 三个平台共用清理与版本逻辑，以下只处理编译产物格式差异。
 if [ "${CLEAN}" = "1" ]; then
@@ -129,49 +200,30 @@ fi
 mkdir -p "${DIST}"
 
 build_windows() {
-  local target="x86_64-pc-windows-msvc"
-  local output="${DIST}/Blip-${VERSION}-windows-x86_64.exe"
-  local cargo_command=(cargo build)
-  local tool
-  case "${PLATFORM}" in
-    MINGW*|MSYS*|CYGWIN*) ;;
-    Darwin|Linux)
-      command -v cargo-xwin >/dev/null \
-        || { echo "交叉编译 Windows x64 需要 cargo-xwin（cargo install cargo-xwin --locked）" >&2; exit 1; }
-      for tool in clang-cl lld-link llvm-rc; do
-        command -v "${tool}" >/dev/null \
-          || { echo "交叉编译 Windows x64 需要 PATH 中的 ${tool}" >&2; exit 1; }
-      done
-      cargo_command=(cargo xwin build)
-      ;;
-    *) echo "不支持的 Windows x64 构建主机：${PLATFORM}" >&2; exit 1 ;;
-  esac
   echo "→ 构建 Windows x64（${PROFILE}）"
-  "${cargo_command[@]}" "${CARGO_FLAGS[@]}" --target "${target}" --target-dir "${ROOT}/target" \
+  "${WINDOWS_CARGO[@]}" "${CARGO_FLAGS[@]}" --target "${WINDOWS_TARGET}" --target-dir "${ROOT}/target" \
     --config 'target.x86_64-pc-windows-msvc.rustflags=["-C","target-feature=+crt-static"]'
-  cp "${ROOT}/target/${target}/${PROFILE}/blip.exe" "${output}"
+  cp "${ROOT}/target/${WINDOWS_TARGET}/${PROFILE}/blip.exe" "${WINDOWS_OUTPUT}"
   printf '%s\n' "${VERSION}" > "${VERSION_FILE}"
-  du -sh "${output}"
+  du -sh "${WINDOWS_OUTPUT}"
 }
 
 build_linux() {
   local binary="${ROOT}/target/${PROFILE}/blip"
-  local target="x86_64-unknown-linux-gnu"
+  local target="${1:-}"
   echo "→ 构建 Linux（${PROFILE}）"
-  if [ "${DESKTOP_TARGET}" != "linux-x64" ]; then
+  if [ -z "${target}" ]; then
     cargo build "${CARGO_FLAGS[@]}" --target-dir "${ROOT}/target"
-  elif [ "${PLATFORM}" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
+  elif [ "${PLATFORM}" = "Linux" ] && [ "${ARCH}" = "x86_64" ]; then
     cargo build "${CARGO_FLAGS[@]}" --target "${target}" --target-dir "${ROOT}/target"
     binary="${ROOT}/target/${target}/${PROFILE}/blip"
   else
-    command -v docker >/dev/null && docker info >/dev/null 2>&1 \
-      || { echo "从其他平台构建 Linux x64 需要已启动的 Docker" >&2; exit 1; }
     local image="blip-build-linux-x64:local"
     local cache="${ROOT}/target/docker-linux-x64"
     mkdir -p "${cache}"
-    docker build --platform linux/amd64 -t "${image}" \
+    "${DOCKER_CMD[@]}" build --platform linux/amd64 -t "${image}" \
       -f "${ROOT}/scripts/linux-x64.Dockerfile" "${ROOT}/scripts"
-    docker run --rm --platform linux/amd64 \
+    "${DOCKER_CMD[@]}" run --rm --platform linux/amd64 \
       --user "$(id -u):$(id -g)" -e HOME=/build -e CARGO_HOME=/build/cargo \
       --mount "type=bind,source=${ROOT},target=/src,readonly" \
       --mount "type=bind,source=${cache},target=/build" \
@@ -185,11 +237,10 @@ build_linux() {
   cp "${ROOT}/scripts/install-linux.sh" "${DIST}/install.sh"
   chmod 644 "${DIST}/cc.rbo.blip.desktop" "${DIST}/blip-app.png"
   chmod +x "${DIST}/blip" "${DIST}/install.sh"
-  if [ "${DESKTOP_TARGET}" = "linux-x64" ]; then
-    local output="${DIST}/Blip-${VERSION}-linux-x86_64.tar.gz"
-    COPYFILE_DISABLE=1 tar --format ustar -C "${DIST}" -czf "${output}" \
+  if [ -n "${target}" ]; then
+    COPYFILE_DISABLE=1 tar --format ustar -C "${DIST}" -czf "${LINUX_X64_OUTPUT}" \
       blip install.sh cc.rbo.blip.desktop blip-app.png
-    du -sh "${output}"
+    du -sh "${LINUX_X64_OUTPUT}"
   fi
   printf '%s\n' "${VERSION}" > "${VERSION_FILE}"
   du -sh "${DIST}/blip"
@@ -198,8 +249,12 @@ build_linux() {
 
 case "${DESKTOP_TARGET}" in
   windows-x64) build_windows; exit 0 ;;
-  linux-x64) build_linux; exit 0 ;;
+  linux-x64) build_linux "${LINUX_X64_TARGET}"; exit 0 ;;
 esac
+if [ "${WITH_CROSS}" = "1" ]; then
+  build_windows
+  build_linux "${LINUX_X64_TARGET}"
+fi
 
 build_mobile() {
   local target="$1"
@@ -275,8 +330,7 @@ DMG_STAGE=$(mktemp -d "${TMPDIR:-/tmp}/blip-dmg.XXXXXX")
 trap 'rm -rf "${DMG_STAGE}"' EXIT
 cp -R "${DIST}/Blip.app" "${DMG_STAGE}/Blip.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
-MAC_ARCH=$(uname -m)
-DMG="${DIST}/Blip-${VERSION}-macos-${MAC_ARCH}.dmg"
+DMG="${DIST}/Blip-${VERSION}-macos-${ARCH}.dmg"
 rm -f "${DMG}"
 if /usr/sbin/diskutil image create from --help >/dev/null 2>&1; then
   /usr/sbin/diskutil image create from --format UDZO --volumeName "Blip" \
@@ -291,10 +345,11 @@ printf '%s\n' "${VERSION}" > "${VERSION_FILE}"
 
 # ---- 4. 汇总 --------------------------------------------------------------
 ELAPSED=$(( $(date +%s) - START ))
+ARTIFACTS=("${DIST}/Blip.app" "${DMG}")
+[ "${WITH_CROSS}" = "1" ] && ARTIFACTS+=("${WINDOWS_OUTPUT}" "${LINUX_X64_OUTPUT}")
 
 echo
 echo "产物（${PROFILE}，${ELAPSED}s）："
-du -sh "${DIST}/Blip.app" | awk -v d="${DIST}" '{printf "  %-6s %s/Blip.app\n", $1, d}'
-du -sh "${DMG}" | awk -v p="${DMG}" '{printf "  %-6s %s\n", $1, p}'
+du -sh "${ARTIFACTS[@]}" | awk -F '\t' '{printf "  %-6s %s\n", $1, $2}'
 echo
 echo "双击启动：open \"${DIST}/Blip.app\""
